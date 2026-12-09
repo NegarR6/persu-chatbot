@@ -6,26 +6,34 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    app_env: str = "development"
-    debug: bool = False
-
-    google_api_key: str = ""
-
-    persu_backend_url: str = "https://api.persu.fpna.ir"
-    persu_http_timeout: float = 10.0
-
-    redis_url: str = ""
-    session_ttl_seconds: int = 86400
-
-    cors_allowed_origins: str = (
-        "http://localhost:3000,http://127.0.0.1:3000,https://persu.fpna.ir"
-    )
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    app_env: str = "development"
+    debug: bool = False
+
+    # LLM Provider Configuration (Cloudflare Workers AI)
+    llm_provider: str = "cloudflare"
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
+    cloudflare_models: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/meta/llama-3.1-8b-instruct"
+    llm_timeout_seconds: float = 12.0
+    llm_strict_error: bool = False
+    llm_show_error_in_reply: bool = True
+
+    # Persu Backend
+    persu_backend_url: str = "https://api.persu.fpna.ir"
+    persu_http_timeout: float = 10.0
+
+    # Redis Session Store
+    redis_url: str = ""
+    session_ttl_seconds: int = 86400
+
+    # CORS
+    cors_allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000,https://persu.fpna.ir"
 
     @property
     def backend_base_url(self) -> str:
@@ -33,11 +41,22 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        return [
-            origin.strip()
-            for origin in self.cors_allowed_origins.split(",")
-            if origin.strip()
-        ]
+        return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
+
+    @property
+    def cloudflare_models_list(self) -> list[str]:
+        return [m.strip() for m in self.cloudflare_models.split(",") if m.strip()]
+
+    @property
+    def is_llm_configured(self) -> bool:
+        acc = self.cloudflare_account_id.strip()
+        tok = self.cloudflare_api_token.strip()
+        return bool(
+            acc
+            and tok
+            and acc != "your-cloudflare-account-id"
+            and tok != "your-cloudflare-api-token"
+        )
 
 
 @lru_cache

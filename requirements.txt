@@ -6,7 +6,6 @@ pydantic-settings
 httpx
 redis
 langchain-core
-langchain-google-genai
 google-genai
 pytest
 pytest-asyncio
