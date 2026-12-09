@@ -8,7 +8,7 @@ import os
 from typing import Any, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from llm_client import LLMServiceError, llm_client
 from bot import handle_chat_turn
-from config import get_settings
+from config import Settings, get_settings
 from persu_client import PersuBackendError, UpstreamAuthError, persu_client
 from session_store import session_store
 
@@ -45,20 +45,7 @@ async def lifespan(_: FastAPI):
         await session_store.close()
 
 
-app = FastAPI(
-    title="Persu AI Assistant API (ARENA)",
-    description="میکروسرویس چت‌بات هوشمند سامانه ورزشی پرسو (متصل به API واقعی Persu و Redis)",
-    version="3.0.0",
-    lifespan=lifespan,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins_list,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=settings.cors_headers_list,
-)
+router = APIRouter()
 
 
 # ---------------------------------------------------------------------------
@@ -72,7 +59,6 @@ def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
     )
 
 
-@app.exception_handler(UpstreamAuthError)
 async def upstream_auth_exception_handler(_: Request, exc: UpstreamAuthError) -> JSONResponse:
     logger.info("Upstream authentication failed: %s", exc)
     return _error_response(
@@ -82,7 +68,6 @@ async def upstream_auth_exception_handler(_: Request, exc: UpstreamAuthError) ->
     )
 
 
-@app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
     errors = exc.errors()
     logger.info("Validation error: %s", errors)
@@ -98,7 +83,7 @@ async def validation_exception_handler(_: Request, exc: RequestValidationError) 
         "درخواست ارسالی نامعتبر است. لطفاً session_id (UUID معتبر) و متن پیام (حداکثر ۱۵۰۰ کاراکتر) را بررسی کنید.",
     )
 
-@app.exception_handler(LLMServiceError)
+
 async def llm_exception_handler(_: Request, exc: LLMServiceError) -> JSONResponse:
     st = exc.llm_status
     http_code = (
@@ -112,7 +97,7 @@ async def llm_exception_handler(_: Request, exc: LLMServiceError) -> JSONRespons
         st.error_message or "خطا در ارتباط با سرویس هوش مصنوعی.",
     )
 
-@app.exception_handler(StarletteHTTPException)
+
 async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSONResponse:
     code_map = {
         400: "validation_error",
@@ -128,7 +113,6 @@ async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSO
     return _error_response(exc.status_code, code, message)
 
 
-@app.exception_handler(Exception)
 async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONResponse:
     logger.exception("Unhandled chatbot error: %s", exc)
     return _error_response(
@@ -219,13 +203,13 @@ class ChatResponse(BaseModel):
 # Operational & Chat Endpoints
 # ---------------------------------------------------------------------------
 
-@app.get("/healthz", tags=["System"])
+@router.get("/healthz", tags=["System"])
 async def healthz() -> dict[str, str]:
     """Fast liveness probe for Docker / Ansible / Load Balancer."""
     return {"status": "ok"}
 
 
-@app.get("/readyz", tags=["System"])
+@router.get("/readyz", tags=["System"])
 async def readyz(check_llm: bool = False) -> Any:
     """Readiness diagnostic endpoint checking Persu backend, Redis, and Cloudflare LLM."""
     current_settings = get_settings()
@@ -257,22 +241,24 @@ async def readyz(check_llm: bool = False) -> Any:
     return payload
 
 
-@app.get("/", include_in_schema=False)
-async def root() -> Any:
+@router.get("/", include_in_schema=False)
+async def root(request: Request) -> Any:
     """Serve local test UI only in debug mode; return service metadata in production."""
-    if settings.debug:
+    if get_settings().debug:
         ui_path = os.path.join(os.path.dirname(__file__), "index.html")
         if os.path.exists(ui_path):
             return FileResponse(ui_path)
-    return {
+    payload: dict[str, Any] = {
         "service": "persu-chatbot",
-        "version": app.version,
-        "docs": "/docs",
+        "version": request.app.version,
         "health": "/healthz",
     }
+    if request.app.docs_url:
+        payload["docs"] = request.app.docs_url
+    return payload
 
 
-@app.post("/api/chat", response_model=ChatResponse, tags=["Chat"])
+@router.post("/api/chat", response_model=ChatResponse, tags=["Chat"])
 async def chat_endpoint(
     req: ChatRequest,
     identity: CallerIdentity = Depends(resolve_caller_identity),
@@ -311,7 +297,7 @@ async def chat_endpoint(
     }
 
 
-@app.delete(
+@router.delete(
     "/api/chat/sessions/{session_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Chat"],
@@ -339,3 +325,38 @@ async def clear_session_endpoint(
 
     await session_store.clear(clean_id, user_id=identity.user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
+    """Build and configure the FastAPI application from runtime settings."""
+    resolved = settings_override or get_settings()
+    disable_docs = resolved.is_production
+
+    fastapi_app = FastAPI(
+        title="Persu AI Assistant API (ARENA)",
+        description="میکروسرویس چت‌بات هوشمند سامانه ورزشی پرسو (متصل به API واقعی Persu و Redis)",
+        version="3.0.0",
+        lifespan=lifespan,
+        docs_url=None if disable_docs else "/docs",
+        redoc_url=None if disable_docs else "/redoc",
+        openapi_url=None if disable_docs else "/openapi.json",
+    )
+
+    fastapi_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=resolved.cors_headers_list,
+    )
+
+    fastapi_app.add_exception_handler(UpstreamAuthError, upstream_auth_exception_handler)
+    fastapi_app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    fastapi_app.add_exception_handler(LLMServiceError, llm_exception_handler)
+    fastapi_app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+    fastapi_app.add_exception_handler(Exception, unhandled_exception_handler)
+    fastapi_app.include_router(router)
+    return fastapi_app
+
+
+app = create_app()

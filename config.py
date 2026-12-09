@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 12.0
     llm_max_attempts: int = 2
     llm_strict_error: bool = False
-    llm_show_error_in_reply: bool = True
+    llm_show_error_in_reply: bool = False
 
     # Persu Backend & Latency Budget
     persu_backend_url: str = "https://api.persu.fpna.ir"

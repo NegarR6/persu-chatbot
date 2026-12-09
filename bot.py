@@ -1580,7 +1580,8 @@ async def handle_chat_turn(
             "لطفاً چند لحظه دیگر دوباره تلاش فرمایید."
         )
 
-    if llm_status.is_error and get_settings().llm_show_error_in_reply:
+    current_settings = get_settings()
+    if llm_status.is_error and current_settings.llm_show_error_in_reply and not current_settings.is_production:
         reply += (
             f"\n\n⚠️ **[خطای سرویس هوش مصنوعی: `{llm_status.error_code}`]** "
             f"{llm_status.error_message} (پاسخ بالا با موتور پشتیبان محلی تولید شد.)"

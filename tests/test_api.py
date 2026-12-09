@@ -7,7 +7,7 @@ import pytest
 
 import api
 import bot
-from config import get_settings
+from config import Settings, get_settings
 from persu_client import PersuBackendError, UpstreamAuthError
 
 SAMPLE_FACILITY = {
@@ -305,3 +305,40 @@ async def test_validation_error_uses_persu_error_envelope(mock_api_dependencies)
         )
         assert r_too_long.status_code == 400
         assert r_too_long.json()["error"]["code"] == "validation_error"
+
+
+@pytest.mark.asyncio
+async def test_production_disables_public_docs_and_error_reply_leakage(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("REDIS_URL", "redis://redis:6379/2")
+    monkeypatch.delenv("LLM_SHOW_ERROR_IN_REPLY", raising=False)
+    get_settings.cache_clear()
+    try:
+        prod_settings = get_settings()
+        assert prod_settings.is_production is True
+        assert prod_settings.llm_show_error_in_reply is False
+        assert Settings().llm_show_error_in_reply is False
+
+        prod_app = api.create_app(prod_settings)
+        transport = httpx.ASGITransport(app=prod_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for path in ("/docs", "/redoc", "/openapi.json"):
+                resp = await client.get(path)
+                assert resp.status_code == 404
+
+            r_root = await client.get("/")
+            assert r_root.status_code == 200
+            assert "docs" not in r_root.json()
+
+        dev_app = api.create_app(Settings(app_env="development", redis_url=""))
+        dev_transport = httpx.ASGITransport(app=dev_app)
+        async with httpx.AsyncClient(transport=dev_transport, base_url="http://test") as client:
+            assert (await client.get("/docs")).status_code == 200
+            assert (await client.get("/openapi.json")).status_code == 200
+            r_dev_root = await client.get("/")
+            assert r_dev_root.status_code == 200
+            assert r_dev_root.json()["docs"] == "/docs"
+    finally:
+        monkeypatch.delenv("APP_ENV", raising=False)
+        monkeypatch.delenv("REDIS_URL", raising=False)
+        get_settings.cache_clear()
