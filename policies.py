@@ -55,6 +55,18 @@ def to_english_digits(text: str) -> str:
     return (text or "").translate(FA_TO_EN_DIGITS)
 
 
+SYSTEM_TRUTHFULNESS_POLICY = (
+    "هرگز اطلاعاتی از قبیل قیمت، امتیاز، ساعت کاری، شماره تماس، امکانات یا وضعیت ظرفیت/فعال بودن مجموعه را "
+    "جعل یا حدس نزنید. اگر مقداری در داده‌های دریافتی از سامانه ثبت نشده یا نامشخص (None) است، "
+    "آن را «نامشخص» اعلام کنید و هرگز عدد صفر یا عبارت رایگان/فعال را جایگزین آن نکنید."
+)
+
+
+def format_facility_context_for_llm(facility: dict[str, object]) -> dict[str, object]:
+    """Return a clean facility dict omitting None/unknown fields for LLM context."""
+    return {k: v for k, v in facility.items() if v is not None}
+
+
 def extract_weekdays(text: str) -> list[str]:
     """Extract Persian weekdays without 'شنبه' colliding with compound days."""
     if not text:

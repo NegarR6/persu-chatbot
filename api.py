@@ -1,11 +1,14 @@
 # api.py
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import logging
 import os
 from typing import Any, Optional
+import uuid
 
-from fastapi import FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -14,7 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bot import handle_chat_turn
 from config import get_settings
-from persu_client import persu_client
+from persu_client import PersuBackendError, UpstreamAuthError, persu_client
 from session_store import session_store
 
 settings = get_settings()
@@ -25,10 +28,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger("persu_chatbot.api")
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Manage startup validation, pooled HTTP client lifecycle, and Redis cleanup."""
+    current_settings = get_settings()
+    if current_settings.is_production and not current_settings.redis_url.strip():
+        raise RuntimeError("REDIS_URL must be configured when APP_ENV=production.")
+    await persu_client.startup()
+    try:
+        yield
+    finally:
+        await persu_client.shutdown()
+        await session_store.close()
+
+
 app = FastAPI(
     title="Persu AI Assistant API (ARENA)",
     description="میکروسرویس چت‌بات هوشمند سامانه ورزشی پرسو (متصل به API واقعی Persu و Redis)",
     version="3.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -36,15 +55,7 @@ app.add_middleware(
     allow_origins=settings.cors_origins_list,
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=[
-        "Authorization",
-        "Content-Type",
-        "Accept",
-        "X-App-Version",
-        "x-platform",
-        "X-Client-Locale",
-        "x-seconds-from-utc",
-    ],
+    allow_headers=settings.cors_headers_list,
 )
 
 
@@ -59,13 +70,30 @@ def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
     )
 
 
+@app.exception_handler(UpstreamAuthError)
+async def upstream_auth_exception_handler(_: Request, exc: UpstreamAuthError) -> JSONResponse:
+    logger.info("Upstream authentication failed: %s", exc)
+    return _error_response(
+        status.HTTP_401_UNAUTHORIZED,
+        "unauthorized",
+        "Authentication credentials are invalid or expired.",
+    )
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
-    logger.info("Validation error: %s", exc.errors())
+    errors = exc.errors()
+    logger.info("Validation error: %s", errors)
+    is_session_id_error = any("session_id" in (err.get("loc") or ()) for err in errors)
+    status_code = (
+        status.HTTP_422_UNPROCESSABLE_CONTENT
+        if is_session_id_error
+        else status.HTTP_400_BAD_REQUEST
+    )
     return _error_response(
-        status.HTTP_400_BAD_REQUEST,
+        status_code,
         "validation_error",
-        "درخواست ارسالی نامعتبر است. لطفاً session_id و متن پیام (حداکثر ۱۵۰۰ کاراکتر) را بررسی کنید.",
+        "درخواست ارسالی نامعتبر است. لطفاً session_id (UUID معتبر) و متن پیام (حداکثر ۱۵۰۰ کاراکتر) را بررسی کنید.",
     )
 
 
@@ -74,9 +102,11 @@ async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSO
     code_map = {
         400: "validation_error",
         401: "unauthorized",
+        403: "forbidden",
         404: "not_found",
         405: "method_not_allowed",
         429: "rate_limited",
+        503: "upstream_unavailable",
     }
     code = code_map.get(exc.status_code, "http_error")
     message = exc.detail if isinstance(exc.detail, str) else "خطا در پردازش درخواست."
@@ -94,15 +124,54 @@ async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONRespons
 
 
 # ---------------------------------------------------------------------------
+# Caller Identity Dependency (Auth & Session Isolation)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CallerIdentity:
+    user_id: Optional[str]
+    device_id: Optional[str]
+    authorization: Optional[str]
+    user_profile: Optional[dict[str, Any]] = None
+
+
+async def resolve_caller_identity(
+    authorization: Optional[str] = Header(default=None),
+    x_device_id: Optional[str] = Header(default=None),
+) -> CallerIdentity:
+    clean_device_id = x_device_id.strip() if x_device_id and x_device_id.strip() else None
+    if authorization is None:
+        return CallerIdentity(user_id=None, device_id=clean_device_id, authorization=None)
+
+    try:
+        user = await persu_client.get_user_profile(authorization)
+    except PersuBackendError as exc:
+        logger.warning("Upstream /api/me unavailable during identity check: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="سرویس احراز هویت موقتاً در دسترس نیست. لطفاً چند لحظه دیگر تلاش کنید.",
+        ) from exc
+
+    user_id = str((user or {}).get("id") or "").strip()
+    if not user_id:
+        raise UpstreamAuthError("Authentication credentials are invalid or expired.")
+
+    return CallerIdentity(
+        user_id=user_id,
+        device_id=clean_device_id,
+        authorization=authorization,
+        user_profile=user,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Schemas
 # ---------------------------------------------------------------------------
 
 class ChatRequest(BaseModel):
-    session_id: str = Field(
-        default="default_user",
-        min_length=1,
-        max_length=128,
-        description="شناسه یکتای نشست گفتگو (تولیدشده در فرانت‌اند، مثلاً UUID)",
+    session_id: uuid.UUID = Field(
+        ...,
+        description="شناسه یکتای نشست گفتگو (UUID الزامی تولیدشده در فرانت‌اند)",
     )
     message: str = Field(
         ...,
@@ -141,16 +210,27 @@ async def healthz() -> dict[str, str]:
 
 
 @app.get("/readyz", tags=["System"])
-async def readyz() -> dict[str, Any]:
+async def readyz() -> Any:
     """Readiness diagnostic endpoint checking Persu backend and Redis session store."""
+    current_settings = get_settings()
     backend_ok = await persu_client.health_check()
     store_mode = await session_store.ping()
-    return {
-        "status": "ok" if backend_ok else "degraded",
+
+    redis_ok = (
+        store_mode == "redis"
+        if (current_settings.is_production or session_store._redis is not None)
+        else store_mode == "memory"
+    )
+    is_healthy = backend_ok and redis_ok
+    payload = {
+        "status": "ok" if is_healthy else "degraded",
         "backend_connected": backend_ok,
-        "backend_url": settings.backend_base_url,
+        "backend_url": current_settings.backend_base_url,
         "session_store": store_mode,
     }
+    if not is_healthy:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
 
 
 @app.get("/", include_in_schema=False)
@@ -171,29 +251,34 @@ async def root() -> Any:
 @app.post("/api/chat", response_model=ChatResponse, tags=["Chat"])
 async def chat_endpoint(
     req: ChatRequest,
-    authorization: Optional[str] = Header(default=None),
+    identity: CallerIdentity = Depends(resolve_caller_identity),
 ) -> dict[str, Any]:
     clean_message = req.message.strip()
-    clean_session_id = req.session_id.strip()
+    clean_session_id = str(req.session_id)
 
     if not clean_message:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="متن پیام نمی‌تواند خالی باشد.",
         )
-    if not clean_session_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="شناسه نشست (session_id) نامعتبر است.",
-        )
 
-    session = await session_store.get(clean_session_id)
+    session = await session_store.get(clean_session_id, user_id=identity.user_id)
+    if identity.user_id is None:
+        if session.device_id and session.device_id != identity.device_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="دسترسی به این نشست برای دستگاه دیگری ثبت شده است.",
+            )
+        if identity.device_id and not session.device_id:
+            session.device_id = identity.device_id
+
     result = await handle_chat_turn(
         clean_message,
         session,
-        authorization_header=authorization,
+        authorization_header=identity.authorization,
+        user_profile=identity.user_profile,
     )
-    await session_store.save(clean_session_id, session)
+    await session_store.save(clean_session_id, session, user_id=identity.user_id)
 
     return {
         "status": "success",
@@ -207,13 +292,26 @@ async def chat_endpoint(
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Chat"],
 )
-async def clear_session_endpoint(session_id: str) -> Response:
-    """Clear conversation history and context for a session (for 'New Chat' button)."""
-    clean_id = session_id.strip()
-    if not clean_id or len(clean_id) > 128:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="شناسه نشست نامعتبر است.",
-        )
-    await session_store.clear(clean_id)
+async def clear_session_endpoint(
+    session_id: uuid.UUID,
+    identity: CallerIdentity = Depends(resolve_caller_identity),
+) -> Response:
+    """Clear conversation history and context for the caller's own scoped session."""
+    clean_id = str(session_id)
+    if identity.user_id is None:
+        if not identity.device_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or device identification is required to delete a session.",
+            )
+        existing = await session_store.get(clean_id, user_id=None)
+        if (existing.device_id and existing.device_id != identity.device_id) or (
+            not existing.device_id and existing.messages
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="شما مجاز به حذف این نشست نیستید.",
+            )
+
+    await session_store.clear(clean_id, user_id=identity.user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

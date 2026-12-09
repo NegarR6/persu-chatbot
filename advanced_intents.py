@@ -265,7 +265,7 @@ async def resolve_user_nickname(
     Fetch authenticated user's display name from GET /api/me once per token
     and cache ONLY a short SHA-256 fingerprint + display name (never the raw JWT).
     """
-    if not authorization_header or not authorization_header.startswith("Bearer "):
+    if authorization_header is None:
         return ""
 
     token_fp = hashlib.sha256(authorization_header.encode("utf-8")).hexdigest()[:12]

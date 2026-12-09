@@ -37,9 +37,9 @@ class RedirectBookingPort(BookingPort):
     ) -> dict[str, Any]:
         fid = str(facility.get("id", ""))
         name = facility.get("name", "مجموعه ورزشی")
-        is_available = bool(facility.get("availability", True))
+        availability = facility.get("availability")
 
-        if not is_available:
+        if availability is False:
             return {
                 "status": "unavailable",
                 "facility": facility,
@@ -60,6 +60,17 @@ class RedirectBookingPort(BookingPort):
             else "\n💡 جهت نهایی‌سازی رزرو در سایت، ورود به حساب کاربری با شماره موبایل مورد نیاز است."
         )
 
+        if availability is True:
+            lead = (
+                f"مجموعه **{name}** در سامانه پرسو فعال است.{slot_note} "
+                "برای مشاهده سانس‌های دقیق و تکمیل فرآیند رزرو، می‌توانید مستقیم وارد صفحه این مجموعه شوید."
+            )
+        else:
+            lead = (
+                f"وضعیت لحظه‌ای ظرفیت و سانس‌های **{name}**{slot_note} در صفحه رزرو این مجموعه نمایش داده می‌شود. "
+                "برای بررسی موجودی و تکمیل فرآیند رزرو، می‌توانید وارد صفحه این مجموعه شوید."
+            )
+
         return {
             "status": "redirect_required",
             "facility": facility,
@@ -71,10 +82,7 @@ class RedirectBookingPort(BookingPort):
                 "path": f"/facilities/{fid}",
                 "requested_slot": requested_slot,
             },
-            "message": (
-                f"مجموعه **{name}** در سامانه پرسو فعال است.{slot_note} "
-                f"برای مشاهده سانس‌های دقیق و تکمیل فرآیند رزرو، می‌توانید مستقیم وارد صفحه این مجموعه شوید.{phone_note}{auth_note}"
-            ),
+            "message": f"{lead}{phone_note}{auth_note}",
         }
 
 
