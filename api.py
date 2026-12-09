@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
-
+from llm_client import LLMServiceError, llm_client
 from bot import handle_chat_turn
 from config import get_settings
 from persu_client import PersuBackendError, UpstreamAuthError, persu_client
@@ -36,9 +36,11 @@ async def lifespan(_: FastAPI):
     if current_settings.is_production and not current_settings.redis_url.strip():
         raise RuntimeError("REDIS_URL must be configured when APP_ENV=production.")
     await persu_client.startup()
+    await llm_client.startup()
     try:
         yield
     finally:
+        await llm_client.shutdown()
         await persu_client.shutdown()
         await session_store.close()
 
@@ -96,6 +98,19 @@ async def validation_exception_handler(_: Request, exc: RequestValidationError) 
         "درخواست ارسالی نامعتبر است. لطفاً session_id (UUID معتبر) و متن پیام (حداکثر ۱۵۰۰ کاراکتر) را بررسی کنید.",
     )
 
+@app.exception_handler(LLMServiceError)
+async def llm_exception_handler(_: Request, exc: LLMServiceError) -> JSONResponse:
+    st = exc.llm_status
+    http_code = (
+        status.HTTP_429_TOO_MANY_REQUESTS
+        if st.status in {"quota_exhausted", "rate_limited"}
+        else status.HTTP_503_SERVICE_UNAVAILABLE
+    )
+    return _error_response(
+        http_code,
+        st.error_code or "llm_error",
+        st.error_message or "خطا در ارتباط با سرویس هوش مصنوعی.",
+    )
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -191,6 +206,7 @@ class ChatDataResponse(BaseModel):
     action: Optional[dict[str, Any]] = None
     invoice: Optional[dict[str, Any]] = None
     quick_replies: list[str]
+    llm_status: Optional[dict[str, Any]] = None
 
 
 class ChatResponse(BaseModel):
@@ -210,11 +226,16 @@ async def healthz() -> dict[str, str]:
 
 
 @app.get("/readyz", tags=["System"])
-async def readyz() -> Any:
-    """Readiness diagnostic endpoint checking Persu backend and Redis session store."""
+async def readyz(check_llm: bool = False) -> Any:
+    """Readiness diagnostic endpoint checking Persu backend, Redis, and Cloudflare LLM."""
     current_settings = get_settings()
     backend_ok = await persu_client.health_check()
     store_mode = await session_store.ping()
+    llm_state = (
+        (await llm_client.health_check()).to_dict()
+        if check_llm
+        else llm_client.last_status.to_dict()
+    )
 
     redis_ok = (
         store_mode == "redis"
@@ -227,6 +248,9 @@ async def readyz() -> Any:
         "backend_connected": backend_ok,
         "backend_url": current_settings.backend_base_url,
         "session_store": store_mode,
+        "llm_provider": current_settings.llm_provider,
+        "llm_configured": current_settings.is_llm_configured,
+        "llm_status": llm_state,
     }
     if not is_healthy:
         return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)

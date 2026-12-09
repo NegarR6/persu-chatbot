@@ -303,23 +303,32 @@ def test_available_models_excludes_retired_gemini_15_flash():
 async def test_latency_budget_caps_llm_rotation_and_terminates_cleanly(monkeypatch):
     call_count = 0
 
-    class SlowStructuredLLM:
-        async def ainvoke(self, prompt):
-            await asyncio.sleep(2.0)
-            return bot.FacilityQuery(intent="chat")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok-test")
+    monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("LLM_SHOW_ERROR_IN_REPLY", "false")
+    from config import get_settings
+    get_settings.cache_clear()
 
-    def fake_get_llm(model_name: str, timeout: float = 8.0):
+    async def slow_post(self, url, headers=None, json=None):
         nonlocal call_count
         call_count += 1
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = SlowStructuredLLM()
-        return mock_llm
+        await asyncio.sleep(2.0)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
 
-    monkeypatch.setattr(bot, "_get_llm", fake_get_llm)
+    monkeypatch.setattr(httpx.AsyncClient, "post", slow_post)
 
     session = SessionData()
-    # Tight 0.8s budget should bound LLM attempt timeout and fall back cleanly well under 1.5s
-    res = await bot.handle_chat_turn("سلام حالت چطوره", session, budget_seconds=0.8)
-    assert call_count <= 2
-    assert res["intent"] == "chat"
-    assert res["reply"]
+    try:
+        # Tight 0.8s budget should bound LLM attempt timeout and fall back cleanly well under 1.5s
+        res = await bot.handle_chat_turn("سلام حالت چطوره", session, budget_seconds=0.8)
+        assert call_count <= 2
+        assert res["intent"] == "chat"
+        assert res["reply"]
+    finally:
+        await bot.llm_client.shutdown()
+        monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+        monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+        monkeypatch.delenv("LLM_MAX_ATTEMPTS", raising=False)
+        monkeypatch.delenv("LLM_SHOW_ERROR_IN_REPLY", raising=False)
+        get_settings.cache_clear()
