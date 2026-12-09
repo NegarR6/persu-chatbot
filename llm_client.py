@@ -1,9 +1,11 @@
 # llm_client.py
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, asdict
 from typing import Any, Optional
 
@@ -120,11 +122,47 @@ class CloudflareLLMClient:
 
     def __init__(self) -> None:
         self.last_status: LLMStatus = LLMStatus(status="idle")
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def startup(self) -> None:
+        if self._client is None or self._client.is_closed:
+            settings = get_settings()
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    timeout=settings.llm_timeout_seconds,
+                    connect=2.0,
+                    read=settings.llm_timeout_seconds,
+                    write=3.0,
+                    pool=2.0,
+                ),
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+
+    async def shutdown(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            settings = get_settings()
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    timeout=settings.llm_timeout_seconds,
+                    connect=2.0,
+                    read=settings.llm_timeout_seconds,
+                    write=3.0,
+                    pool=2.0,
+                ),
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+        return self._client
 
     async def extract_json_intent(
         self,
         system_prompt: str,
         user_prompt: str,
+        deadline: Optional[float] = None,
     ) -> tuple[Optional[dict[str, Any]], LLMStatus]:
         settings = get_settings()
 
@@ -144,97 +182,109 @@ class CloudflareLLMClient:
             "Authorization": f"Bearer {settings.cloudflare_api_token.strip()}",
             "Content-Type": "application/json",
         }
-        models = settings.cloudflare_models_list or ["@cf/meta/llama-3.1-8b-instruct"]
+        models = (settings.cloudflare_models_list or ["@cf/meta/llama-3.1-8b-instruct"])[
+            : max(1, settings.llm_max_attempts)
+        ]
         last_failure: Optional[LLMStatus] = None
 
-        async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
-            for model_name in models:
-                payload = {
-                    "model": model_name,
-                    "temperature": 0,
-                    "max_tokens": 350,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                }
-                try:
+        client = self._get_client()
+        for model_name in models:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.4:
+                    logger.warning("Request budget exhausted (%.2fs left); skipping Cloudflare LLM", remaining)
+                    break
+                attempt_timeout = min(settings.llm_timeout_seconds, max(0.3, remaining - 0.2))
+            else:
+                attempt_timeout = settings.llm_timeout_seconds
+
+            payload = {
+                "model": model_name,
+                "temperature": 0,
+                "max_tokens": 350,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            try:
+                async with asyncio.timeout(attempt_timeout):
                     resp = await client.post(url, headers=headers, json=payload)
-                except httpx.TimeoutException:
-                    last_failure = LLMStatus(
-                        provider="cloudflare",
-                        model=model_name,
-                        status="unreachable",
-                        error_code="llm_timeout",
-                        error_message="پاسخی از Cloudflare Workers AI در زمان مجاز دریافت نشد (Timeout).",
-                    )
-                    logger.error("Cloudflare LLM timeout on model=%s", model_name)
-                    continue
-                except httpx.RequestError as exc:
-                    last_failure = LLMStatus(
-                        provider="cloudflare",
-                        model=model_name,
-                        status="unreachable",
-                        error_code="llm_unreachable",
-                        error_message=f"خطای اتصال شبکه به Cloudflare Workers AI: {exc.__class__.__name__}",
-                    )
-                    logger.error("Cloudflare LLM network error on model=%s: %s", model_name, exc)
-                    continue
+            except (httpx.TimeoutException, TimeoutError):
+                last_failure = LLMStatus(
+                    provider="cloudflare",
+                    model=model_name,
+                    status="unreachable",
+                    error_code="llm_timeout",
+                    error_message="پاسخی از Cloudflare Workers AI در زمان مجاز دریافت نشد (Timeout).",
+                )
+                logger.error("Cloudflare LLM timeout on model=%s", model_name)
+                continue
+            except httpx.RequestError as exc:
+                last_failure = LLMStatus(
+                    provider="cloudflare",
+                    model=model_name,
+                    status="unreachable",
+                    error_code="llm_unreachable",
+                    error_message=f"خطای اتصال شبکه به Cloudflare Workers AI: {exc.__class__.__name__}",
+                )
+                logger.error("Cloudflare LLM network error on model=%s: %s", model_name, exc)
+                continue
 
-                if resp.status_code != 200:
-                    last_failure = _classify_http_error(resp.status_code, resp.text[:400], model_name)
-                    logger.error(
-                        "Cloudflare LLM HTTP %s on model=%s: code=%s body=%s",
-                        resp.status_code,
-                        model_name,
-                        last_failure.error_code,
-                        resp.text[:250],
-                    )
-                    # Quota exhausted or auth error affects the whole account — no need to retry other models
-                    if last_failure.status in {"quota_exhausted", "auth_error"}:
-                        self.last_status = last_failure
-                        return None, last_failure
-                    continue
+            if resp.status_code != 200:
+                last_failure = _classify_http_error(resp.status_code, resp.text[:400], model_name)
+                logger.error(
+                    "Cloudflare LLM HTTP %s on model=%s: code=%s body=%s",
+                    resp.status_code,
+                    model_name,
+                    last_failure.error_code,
+                    resp.text[:250],
+                )
+                # Quota exhausted or auth error affects the whole account — no need to retry other models
+                if last_failure.status in {"quota_exhausted", "auth_error"}:
+                    self.last_status = last_failure
+                    return None, last_failure
+                continue
 
-                try:
-                    data = resp.json()
-                    content = (
-                        data.get("choices", [{}])[0]
-                        .get("message", {})
-                        .get("content", "")
-                    )
-                except Exception as exc:
-                    last_failure = LLMStatus(
-                        provider="cloudflare",
-                        model=model_name,
-                        status="parse_error",
-                        error_code="llm_invalid_response",
-                        error_message=f"ساختار پاسخ دریافتی از Cloudflare معتبر نبود: {exc.__class__.__name__}",
-                        http_status=200,
-                    )
-                    logger.warning("Cloudflare response structure error: %s", exc)
-                    continue
-
-                parsed = _extract_json_object(content)
-                if parsed is not None:
-                    ok_status = LLMStatus(
-                        provider="cloudflare",
-                        model=model_name,
-                        status="ok",
-                        http_status=200,
-                    )
-                    self.last_status = ok_status
-                    return parsed, ok_status
-
+            try:
+                data = resp.json()
+                content = (
+                    data.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                )
+            except Exception as exc:
                 last_failure = LLMStatus(
                     provider="cloudflare",
                     model=model_name,
                     status="parse_error",
-                    error_code="llm_invalid_json",
-                    error_message="خروجی مدل Cloudflare فرمت JSON معتبر نداشت.",
+                    error_code="llm_invalid_response",
+                    error_message=f"ساختار پاسخ دریافتی از Cloudflare معتبر نبود: {exc.__class__.__name__}",
                     http_status=200,
                 )
-                logger.warning("Cloudflare returned non-JSON on model=%s: %s", model_name, content[:150])
+                logger.warning("Cloudflare response structure error: %s", exc)
+                continue
+
+            parsed = _extract_json_object(content)
+            if parsed is not None:
+                ok_status = LLMStatus(
+                    provider="cloudflare",
+                    model=model_name,
+                    status="ok",
+                    http_status=200,
+                )
+                self.last_status = ok_status
+                return parsed, ok_status
+
+            last_failure = LLMStatus(
+                provider="cloudflare",
+                model=model_name,
+                status="parse_error",
+                error_code="llm_invalid_json",
+                error_message="خروجی مدل Cloudflare فرمت JSON معتبر نداشت.",
+                http_status=200,
+            )
+            logger.warning("Cloudflare returned non-JSON on model=%s: %s", model_name, content[:150])
 
         final_failure = last_failure or LLMStatus(
             provider="cloudflare",

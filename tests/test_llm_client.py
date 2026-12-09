@@ -1,4 +1,6 @@
 # tests/test_llm_client.py
+import uuid
+
 import httpx
 import pytest
 
@@ -81,7 +83,7 @@ async def test_cloudflare_strict_error_returns_http_429(monkeypatch):
 
     transport = httpx.ASGITransport(app=api.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post("/api/chat", json={"session_id": "s-strict", "message": "سلام"})
+        resp = await client.post("/api/chat", json={"session_id": str(uuid.uuid4()), "message": "سلام"})
         assert resp.status_code == 429
         assert resp.json()["error"]["code"] == "llm_quota_exhausted"
     get_settings.cache_clear()

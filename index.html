@@ -342,7 +342,16 @@
         animateBg();
 
         /* --- ۲. منطق اصلی چت‌بات و محافظت در برابر کلیک همزمان --- */
-        let sessionId = "user_" + Math.random().toString(36).substring(2, 9);
+        function newSessionUuid() {
+            if (window.crypto && typeof window.crypto.randomUUID === "function") {
+                return window.crypto.randomUUID();
+            }
+            return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+                const r = (Math.random() * 16) | 0;
+                return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+            });
+        }
+        let sessionId = newSessionUuid();
         let isProcessing = false;
         const chatBox = document.getElementById("chatBox");
         const quickRepliesBox = document.getElementById("quickReplies");
@@ -357,7 +366,7 @@
             </div>`;
 
         function resetSession() {
-            sessionId = "user_" + Math.random().toString(36).substring(2, 9);
+            sessionId = newSessionUuid();
             isProcessing = false;
             chatBox.innerHTML = `
                 <div class="flex items-start gap-3.5 msg-enter">

@@ -21,12 +21,16 @@ class Settings(BaseSettings):
     cloudflare_api_token: str = ""
     cloudflare_models: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/meta/llama-3.1-8b-instruct"
     llm_timeout_seconds: float = 12.0
+    llm_max_attempts: int = 2
     llm_strict_error: bool = False
     llm_show_error_in_reply: bool = True
 
-    # Persu Backend
+    # Persu Backend & Latency Budget
     persu_backend_url: str = "https://api.persu.fpna.ir"
-    persu_http_timeout: float = 10.0
+    persu_http_timeout: float = 5.0
+    persu_me_timeout: float = 3.0
+    persu_facilities_timeout: float = 4.0
+    chat_request_budget_seconds: float = 24.0
 
     # Redis Session Store
     redis_url: str = ""
@@ -34,6 +38,14 @@ class Settings(BaseSettings):
 
     # CORS
     cors_allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000,https://persu.fpna.ir"
+    cors_allowed_headers: str = (
+        "Authorization,Content-Type,Accept,X-App-Version,"
+        "x-platform,X-Client-Locale,x-seconds-from-utc,x-device-id,x-device-info"
+    )
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() == "production"
 
     @property
     def backend_base_url(self) -> str:
@@ -42,6 +54,10 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
+
+    @property
+    def cors_headers_list(self) -> list[str]:
+        return [h.strip() for h in self.cors_allowed_headers.split(",") if h.strip()]
 
     @property
     def cloudflare_models_list(self) -> list[str]:

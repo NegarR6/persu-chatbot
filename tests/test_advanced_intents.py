@@ -1,8 +1,12 @@
 # tests/test_advanced_intents.py
-import pytest
 from unittest.mock import AsyncMock
 
+import httpx
+import pytest
+
+import advanced_intents
 import bot
+from persu_client import PersuAPIClient
 from policies import normalize_text
 from session_store import SessionData
 
@@ -19,7 +23,7 @@ MOCK_CATALOG = [
         "rating": 4.7,
         "availability": True,
         "gender": "بانوان و آقایان",
-        "opening_hours": "۰۸:۰۰ تا ۲۳:۰۰",
+        "hours": "۰۸:۰۰ تا ۲۳:۰۰",
         "amenities": ["سونا", "جکوزی"],
     },
     {
@@ -55,7 +59,7 @@ MOCK_CATALOG = [
 
 @pytest.fixture
 def realistic_mock_backend(monkeypatch):
-    async def fake_search(q="", city="", facility_type="", limit=None):
+    async def fake_search(q="", city="", facility_type="", limit=None, timeout=None):
         norm_q = normalize_text(q)
         tokens = [t for t in norm_q.split() if len(t) >= 2]
         matched = []
@@ -70,24 +74,14 @@ def realistic_mock_backend(monkeypatch):
                     matched.append(dict(item))
         return matched[:limit] if limit else matched
 
-    async def fake_detail(fid):
-        for item in MOCK_CATALOG:
-            if item["id"] == fid:
-                return dict(item)
-        return None
-
-    async def fake_enrich(facilities, top_k=5):
-        return facilities[:top_k]
-
-    async def fake_profile(auth_header):
+    async def fake_profile(auth_header, timeout=None):
         if auth_header == "Bearer valid-test-jwt":
             return {"id": "user-uuid", "phone": "+989123456789", "nickName": "سارا"}
         return None
 
     monkeypatch.setattr(bot.persu_client, "search_facilities", AsyncMock(side_effect=fake_search))
-    monkeypatch.setattr(bot.persu_client, "get_facility_detail", AsyncMock(side_effect=fake_detail))
-    monkeypatch.setattr(bot.persu_client, "enrich_facilities", AsyncMock(side_effect=fake_enrich))
     monkeypatch.setattr(bot.persu_client, "get_user_profile", AsyncMock(side_effect=fake_profile))
+    monkeypatch.setattr(advanced_intents.persu_client, "get_user_profile", AsyncMock(side_effect=fake_profile))
 
 
 @pytest.mark.asyncio
@@ -101,6 +95,38 @@ async def test_conditional_availability_switches_to_fallback(realistic_mock_back
     assert "غیرفعال / تکمیل ظرفیت" in res["reply"]
     assert len(res["facilities"]) == 1
     assert res["facilities"][0]["name"] == "استخر المپیک تهران"
+
+
+@pytest.mark.asyncio
+async def test_conditional_availability_handles_none_without_claiming_active(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/facilities":
+            return httpx.Response(
+                200,
+                json={
+                    "facilities": [
+                        {"id": "id-pars", "name": "استخر پارس", "type": "استخر", "location": "تهران"},
+                        {"id": "id-olympic", "name": "استخر المپیک تهران", "type": "استخر", "location": "تهران"},
+                    ]
+                },
+            )
+        pytest.fail(f"Unexpected call to {request.url.path}")
+
+    mock_http = httpx.AsyncClient(base_url="http://backend.local", transport=httpx.MockTransport(handler))
+    test_client = PersuAPIClient(client=mock_http)
+    monkeypatch.setattr(bot, "persu_client", test_client)
+
+    session = SessionData()
+    try:
+        res = await bot.handle_chat_turn(
+            "اگه استخر پارس فعاله همونو رزرو کن وگرنه استخر المپیک تهران رو نشون بده",
+            session,
+        )
+        assert res["intent"] == "conditional_check"
+        assert "در سامانه پرسو **فعال** است" not in res["reply"]
+        assert "صفحه رزرو" in res["reply"]
+    finally:
+        await test_client.shutdown()
 
 
 @pytest.mark.asyncio
