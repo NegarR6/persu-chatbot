@@ -344,5 +344,5 @@ The container runs `exec uvicorn api:app --host 0.0.0.0 --port ${PORT:-8000} --w
 ## Frontend & Backend Integration Notes
 
 - **Nullable Facility Fields:** In `data.facilities[*]`, `price`, `rating`, `availability`, `hours`, `gender`, `phone`, `amenities`, and `picture` may be `null` when absent in the database. UI components must handle `null` gracefully rather than assuming defaults.
-- **Payment Confirmation Security:** Creating a reservation via chat always places it in `pending_payment` (15-minute hold). Only a server-verified signed payment callback in `persu-backend` transitions a booking to `confirmed`.
-- **Staging Seed Check:** `persu-backend` starts with an empty facilities table until `python manage.py seed_facilities` (or `--if-empty` via the startup script) has populated listings.
+- **Payment Confirmation Security:** Creating a reservation via chat always places it in `pending_payment` (15-minute hold) and returns the server-generated `paymentUrl` (Zarinpal StartPay in production, or the signed mock gateway in local/test mode). Only a server-verified payment callback or provider inquiry in `persu-backend` transitions a booking to `confirmed`.
+- **Database Bootstrap:** `persu-backend` automatically populates the catalogue (~9,000 scraped facilities) on first startup via `python manage.py import_scraped_facilities --if-empty` (falling back to `seed_facilities --if-empty` if the fixture is absent).
