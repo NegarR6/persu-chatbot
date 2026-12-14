@@ -8,7 +8,7 @@ import time
 import warnings
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from advanced_intents import (
     detect_bot_opinion,
@@ -155,6 +155,25 @@ class FacilityQuery(BaseModel):
     also_ask_opinion_sport: Optional[str] = Field(default=None)
     has_meta_complaint: bool = Field(default=False)
     has_warm_greeting: bool = Field(default=False)
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_llm_nulls_and_unknowns(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        cleaned = {k: v for k, v in data.items() if v is not None}
+        valid_intents = {
+            "search", "availability", "book", "conditional_check", "compare",
+            "facility_info", "split_cost", "faq", "cancel", "status",
+            "bot_opinion", "meta_feedback", "unsupported_sport",
+            "security_violation", "inappropriate", "out_of_scope", "chat",
+        }
+        if cleaned.get("intent") not in valid_intents:
+            cleaned["intent"] = "chat"
+        if cleaned.get("gender") not in {"", "بانوان", "آقایان"}:
+            cleaned["gender"] = ""
+        if cleaned.get("sort_by") not in {"relevance", "cheapest", "most_expensive", "highest_rated"}:
+            cleaned["sort_by"] = "relevance"
+        return cleaned
 
 
 # ---------------------------------------------------------------------------
