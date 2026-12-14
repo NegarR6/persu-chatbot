@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
 import httpx
@@ -69,7 +69,10 @@ def _classify_http_error(status_code: int, body_text: str, model: str) -> LLMSta
     lower_body = (body_text or "").lower()
 
     if status_code == 429:
-        if any(tok in lower_body for tok in ("4006", "neuron", "daily free allocation", "quota", "exceeded your", "credit")):
+        if any(
+            tok in lower_body
+            for tok in ("4006", "neuron", "daily free allocation", "quota", "exceeded your", "credit")
+        ):
             return LLMStatus(
                 provider="cloudflare",
                 model=model,
@@ -123,39 +126,48 @@ class CloudflareLLMClient:
     def __init__(self) -> None:
         self.last_status: LLMStatus = LLMStatus(status="idle")
         self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _build_http_client(self) -> httpx.AsyncClient:
+        settings = get_settings()
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                timeout=settings.llm_timeout_seconds,
+                connect=2.0,
+                read=settings.llm_timeout_seconds,
+                write=3.0,
+                pool=2.0,
+            ),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
 
     async def startup(self) -> None:
-        if self._client is None or self._client.is_closed:
-            settings = get_settings()
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(
-                    timeout=settings.llm_timeout_seconds,
-                    connect=2.0,
-                    read=settings.llm_timeout_seconds,
-                    write=3.0,
-                    pool=2.0,
-                ),
-                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-            )
+        self._get_client()
 
     async def shutdown(self) -> None:
         if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
+            try:
+                await self._client.aclose()
+            except RuntimeError:
+                # Ignore when tearing down after the owning event loop has already closed
+                pass
         self._client = None
+        self._client_loop = None
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            settings = get_settings()
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(
-                    timeout=settings.llm_timeout_seconds,
-                    connect=2.0,
-                    read=settings.llm_timeout_seconds,
-                    write=3.0,
-                    pool=2.0,
-                ),
-                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-            )
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        loop_changed = (
+            self._client_loop is not None
+            and running_loop is not None
+            and (self._client_loop.is_closed() or self._client_loop is not running_loop)
+        )
+        if self._client is None or self._client.is_closed or loop_changed:
+            self._client = self._build_http_client()
+            self._client_loop = running_loop
         return self._client
 
     async def extract_json_intent(
@@ -192,7 +204,18 @@ class CloudflareLLMClient:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.4:
-                    logger.warning("Request budget exhausted (%.2fs left); skipping Cloudflare LLM", remaining)
+                    logger.warning(
+                        "Request budget exhausted (%.2fs left); skipping Cloudflare LLM",
+                        remaining,
+                    )
+                    if last_failure is None:
+                        last_failure = LLMStatus(
+                            provider="cloudflare",
+                            model=model_name,
+                            status="unreachable",
+                            error_code="llm_timeout",
+                            error_message="بودجه زمانی پاسخگویی پیش از تماس با Cloudflare Workers AI به پایان رسید.",
+                        )
                     break
                 attempt_timeout = min(settings.llm_timeout_seconds, max(0.3, remaining - 0.2))
             else:
