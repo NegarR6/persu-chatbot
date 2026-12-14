@@ -1,6 +1,6 @@
 # tests/test_bot_engine.py
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -78,7 +78,16 @@ SAMPLE_FACILITIES = [
 @pytest.fixture
 def mock_persu_backend(monkeypatch):
     search_mock = AsyncMock(return_value=[dict(f) for f in SAMPLE_FACILITIES])
+    avail_mock = AsyncMock(
+        return_value={
+            "date": "1405-09-24",
+            "sessions": 1,
+            "totalPrice": 350000.0,
+            "slots": [{"start": "18:00", "end": "19:00", "available": True}],
+        }
+    )
     monkeypatch.setattr(bot.persu_client, "search_facilities", search_mock)
+    monkeypatch.setattr(bot.persu_client, "get_facility_availability", avail_mock)
     return search_mock
 
 
@@ -102,7 +111,6 @@ async def test_cheapest_search_ignores_unpriced_and_sorts_none_last(mock_persu_b
 
     assert res["intent"] == "search"
     assert len(res["facilities"]) == 1
-    # Must pick 300,000 Toman venue, NOT the unpriced (None) venue
     assert res["facilities"][0]["name"] == "استخر عمومی مهر"
     assert res["facilities"][0]["price"] == 300000.0
     joined_qr = " ".join(res["quick_replies"])
@@ -120,20 +128,20 @@ async def test_implicit_budget_coreference_and_booking_flow(mock_persu_backend):
     returned_names = [f["name"] for f in r1["facilities"]]
     assert "استخر المپیک تهران" in returned_names
     assert "استخر عمومی مهر" in returned_names
-    assert "استخر غیرفعال پارس" not in returned_names  # 380,000 > 360,000
+    assert "استخر غیرفعال پارس" not in returned_names
 
-    # Turn 2: Coreference detail question ("اولی ساعت کاری و شماره تماسش چنده؟")
+    # Turn 2: Coreference detail question
     r2 = await bot.handle_chat_turn("اولی ساعت کاری و شماره تماسش چنده؟", session)
     assert r2["intent"] == "facility_info"
     assert "۰۸:۰۰ تا ۲۳:۰۰" in r2["reply"]
     assert "021-88001122" in r2["reply"]
 
-    # Turn 3: Split cost ("دونگ اولی برای ۵ نفر چقدره؟")
+    # Turn 3: Split cost
     r3 = await bot.handle_chat_turn("دونگ اولی برای ۵ نفر چقدره؟", session)
     assert r3["intent"] == "split_cost"
     assert "70,000" in r3["reply"]
 
-    # Turn 4: Booking redirect on verified active facility
+    # Turn 4: Guest booking redirect with live slots hint
     r4 = await bot.handle_chat_turn("اولی رو برای دوشنبه ساعت ۱۸ رزرو کن", session)
     assert r4["intent"] == "book"
     assert r4["booking_status"] == "redirect_required"
@@ -153,29 +161,57 @@ async def test_compare_context_facilities(mock_persu_backend):
 
 
 @pytest.mark.asyncio
-async def test_persu_client_never_calls_detail_endpoint_and_filters_locally():
+async def test_persu_client_supports_drf_pagination_detail_and_legacy_fallback():
     recorded_requests: list[tuple[str, dict[str, str]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         recorded_requests.append((request.url.path, dict(request.url.params)))
         if request.url.path == "/api/facilities":
+            if request.url.params.get("page") == "99":
+                return httpx.Response(404, json={"error": {"code": "not_found", "message": "Invalid page."}})
+            if request.url.params.get("city") == "شیراز":
+                return httpx.Response(
+                    200,
+                    json={
+                        "count": 1,
+                        "next": None,
+                        "previous": None,
+                        "results": [
+                            {
+                                "id": "fac-shiraz-1",
+                                "name": "استخر شيراز",
+                                "type": "استخر",
+                                "location": "شيراز، معالي\u200cآباد",
+                            }
+                        ],
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
-                    "facilities": [
+                    "count": 1,
+                    "next": None,
+                    "previous": None,
+                    "results": [
                         {
                             "id": "fac-tehran-1",
                             "name": "استخر المپیک",
                             "type": "استخر سرپوشیده",
                             "location": "تهران، ونک",
-                        },
-                        {
-                            "id": "fac-shiraz-1",
-                            "name": "استخر شيراز",
-                            "type": "استخر",
-                            "location": "شيراز، معالي\u200cآباد",
-                        },
-                    ]
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/facilities/fac-tehran-1":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "fac-tehran-1",
+                    "name": "استخر المپیک",
+                    "type": "استخر سرپوشیده",
+                    "location": "تهران، ونک",
+                    "opening_hours": "08:00 - 23:00",
+                    "phone": "021-88001122",
                 },
             )
         return httpx.Response(404, json={"error": {"code": "not_found", "message": "Not Found"}})
@@ -186,7 +222,7 @@ async def test_persu_client_never_calls_detail_endpoint_and_filters_locally():
     )
     client = PersuAPIClient(client=mock_http)
 
-    # Search with city + facility_type must NEVER send city or type query params
+    # Search uses paginated DRF `results` envelope with `city`, `type`, `page_size`
     results = await client.search_facilities(q="استخر", city="شیراز", facility_type="استخر")
     assert len(results) == 1
     assert results[0]["id"] == "fac-shiraz-1"
@@ -198,21 +234,18 @@ async def test_persu_client_never_calls_detail_endpoint_and_filters_locally():
     assert results[0]["phone"] is None
     assert results[0]["amenities"] is None
 
-    # Empty search guard must use q='تهران', never params['city']
-    empty_results = await client.search_facilities()
-    assert len(empty_results) == 1
-    assert empty_results[0]["id"] == "fac-tehran-1"
+    # Out-of-range page returns [] cleanly instead of crashing
+    assert await client.search_facilities(q="استخر", page=99) == []
 
-    # Detail lookup resolves from cache/GET /api/facilities, NEVER /api/facilities/{id}
+    # Detail lookup fetches GET /api/facilities/{id} and normalizes opening_hours -> hours
     detail = await client.get_facility_detail("fac-tehran-1")
-    assert detail is not None and detail["id"] == "fac-tehran-1"
+    assert detail is not None
+    assert detail["hours"] == "08:00 - 23:00"
+    assert detail["phone"] == "021-88001122"
 
-    for path, params in recorded_requests:
-        assert path == "/api/facilities"
-        assert "city" not in params
-        assert "type" not in params
+    assert any(p == "/api/facilities" and params.get("page_size") == "100" for p, params in recorded_requests)
+    assert any(p == "/api/facilities/fac-tehran-1" for p, _ in recorded_requests)
 
-    # Verify the same pooled client instance was reused (and close cleanly on shutdown)
     assert client._get_client() is mock_http
     await client.shutdown()
     assert mock_http.is_closed
@@ -239,7 +272,6 @@ async def test_persu_client_auth_401_vs_5xx():
             await client.get_user_profile("Bearer bad")
         with pytest.raises(UpstreamAuthError):
             await client.get_user_profile("InvalidScheme xyz")
-        # 500 must NOT raise UpstreamAuthError
         with pytest.raises(Exception) as exc_info:
             await client.get_user_profile("Bearer boom")
         assert not isinstance(exc_info.value, UpstreamAuthError)
@@ -256,8 +288,13 @@ async def test_minimal_backend_schema_never_fabricates_availability_or_zero_pric
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/facilities":
-            return httpx.Response(200, json={"facilities": minimal_catalog})
-        pytest.fail(f"Unexpected HTTP call to {request.url.path}")
+            return httpx.Response(
+                200,
+                json={"count": 2, "next": None, "previous": None, "results": minimal_catalog},
+            )
+        if request.url.path == "/api/facilities/id-1":
+            return httpx.Response(200, json=minimal_catalog[0])
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "Not Found"}})
 
     mock_http = httpx.AsyncClient(
         base_url="http://backend.local",
@@ -320,7 +357,6 @@ async def test_latency_budget_caps_llm_rotation_and_terminates_cleanly(monkeypat
 
     session = SessionData()
     try:
-        # Tight 0.8s budget should bound LLM attempt timeout and fall back cleanly well under 1.5s
         res = await bot.handle_chat_turn("سلام حالت چطوره", session, budget_seconds=0.8)
         assert call_count <= 2
         assert res["intent"] == "chat"
