@@ -1494,10 +1494,6 @@ def generate_quick_replies(
     ]
 
 
-# ---------------------------------------------------------------------------
-# Layer 6: Main Async Orchestrator
-# ---------------------------------------------------------------------------
-
 async def handle_chat_turn(
     user_query: str,
     session: SessionData,
@@ -1544,10 +1540,36 @@ async def handle_chat_turn(
             else ""
         )
     )
+
+    operational_intents = {"availability", "book", "facility_info", "status"}
+    explicit_policy_words = (
+        "قانون",
+        "قوانین",
+        "مقررات",
+        "شرایط",
+        "ضوابط",
+        "جریمه",
+        "استرداد",
+        "بازگشت وجه",
+        "مهلت",
+        "بارندگی",
+        "تاخیر",
+        "تأخیر",
+    )
+    norm_user_query = normalize_text(user_query)
+    allow_secondary_faq = (
+        filters.intent not in operational_intents
+        or any(word in norm_user_query for word in explicit_policy_words)
+    )
+
     policy_prefix = ""
-    if policy_context and filters.intent not in {
-        "faq", "cancel", "inappropriate", "security_violation", "out_of_scope"
-    }:
+    if (
+        policy_context
+        and allow_secondary_faq
+        and filters.intent not in {
+            "faq", "cancel", "inappropriate", "security_violation", "out_of_scope"
+        }
+    ):
         policy_prefix = f"📌 **پاسخ به پرسش شما درباره قوانین پرسو:**\n{policy_context}\n\n---\n"
 
     opinion_suffix = (
