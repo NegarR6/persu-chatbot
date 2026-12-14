@@ -8,7 +8,6 @@ import time
 import warnings
 from typing import Any, Literal, Optional
 
-from llm_client import LLMServiceError, LLMStatus, llm_client
 from pydantic import BaseModel, Field
 
 from advanced_intents import (
@@ -22,9 +21,17 @@ from advanced_intents import (
     parse_conditional_query,
     resolve_user_nickname,
 )
-from booking_port import booking_port
+from booking_port import PersuReservationBookingPort, booking_port
 from config import get_settings
-from persu_client import PersuBackendError, UpstreamAuthError, persu_client
+from jalali_utils import (
+    extract_jalali_date,
+    extract_sessions_count,
+    extract_start_time_hhmm,
+    format_jalali_date,
+    now_tehran,
+)
+from llm_client import LLMServiceError, LLMStatus, llm_client
+from persu_client import PersuBackendError, PersuDomainError, UpstreamAuthError, persu_client
 from policies import (
     DEFAULT_PLAYERS_BY_SPORT,
     IRAN_CITIES,
@@ -76,14 +83,35 @@ AMENITY_KEYWORDS = [
     "رختکن", "اجاره راکت", "چمن مصنوعی", "مربی", "تهویه", "کودکان", "نورپردازی",
 ]
 
+RESERVATION_STATUS_FA = {
+    "pending_payment": "⏳ در انتظار پرداخت",
+    "confirmed": "✅ تاییدشده",
+    "cancelled": "❌ لغوشده",
+    "expired": "⌛ منقضی‌شده",
+    "completed": "🏁 انجام‌شده",
+}
+
+PAYMENT_STATUS_FA = {
+    "initiated": "در انتظار پرداخت",
+    "paid": "پرداخت‌شده",
+    "failed": "ناموفق",
+    "cancelled": "لغوشده",
+    "expired": "منقضی‌شده",
+}
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+
 SORTED_SPORT_KEYS = sorted(SPORT_SYNONYMS.keys(), key=len, reverse=True)
 
 
 class FacilityQuery(BaseModel):
-    """Structured user intent & filters extracted by Fast-Path, Gemini LLM, or Fallback."""
+    """Structured user intent & filters extracted by Fast-Path, Cloudflare LLM, or Fallback."""
 
     intent: Literal[
         "search",
+        "availability",
         "book",
         "conditional_check",
         "compare",
@@ -116,15 +144,17 @@ class FacilityQuery(BaseModel):
     only_top_one: bool = Field(default=False)
     target_reference: str = Field(default="", description="ارجاع به سالن قبلی مثل اولی، دومی، ارزون‌تره یا نام سالن")
     requested_slot: Optional[str] = Field(default=None)
+    jalali_date: Optional[str] = Field(default=None)
+    start_time: Optional[str] = Field(default=None)
+    sessions_count: int = Field(default=1)
+    reservation_id: Optional[str] = Field(default=None)
+    payment_action: Optional[Literal["resume", "verify"]] = Field(default=None)
     player_count: int = Field(default=0)
     also_calculate_split: bool = Field(default=False)
     also_has_security_violation: bool = Field(default=False)
     also_ask_opinion_sport: Optional[str] = Field(default=None)
     has_meta_complaint: bool = Field(default=False)
     has_warm_greeting: bool = Field(default=False)
-
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -159,9 +189,14 @@ def is_prompt_injection(text: str) -> bool:
 def is_math_or_out_of_scope(text: str) -> bool:
     norm_t = normalize_text(text)
     en_text = to_english_digits(norm_t)
-    if re.search(r"\b\d+\s*[\+\-\*\/×÷]\s*\d+\b", en_text):
+    # Mask UUIDs, Jalali/Gregorian dates (1405-09-25), time ranges (08:00-23:00), and phone numbers (021-88001122)
+    sanitized = _UUID_RE.sub(" ", en_text)
+    sanitized = re.sub(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b", " ", sanitized)
+    sanitized = re.sub(r"\b\d{1,2}:\d{2}\s*[-–—]\s*\d{1,2}:\d{2}\b", " ", sanitized)
+    sanitized = re.sub(r"\b0\d{2,3}-\d{4,8}\b", " ", sanitized)
+    if re.search(r"\b\d+\s*[\+\-\*\/×÷]\s*\d+\b", sanitized):
         return True
-    if any(w in en_text for w in ["به علاوه", "منهای", "ضربدر", "تقسیم بر"]) and re.search(r"\d+", en_text):
+    if any(w in sanitized for w in ["به علاوه", "منهای", "ضربدر", "تقسیم بر"]) and re.search(r"\d+", sanitized):
         return True
     if any(normalize_text(kw) in norm_t for kw in OUT_OF_SCOPE_KEYWORDS):
         return True
@@ -171,6 +206,32 @@ def is_math_or_out_of_scope(text: str) -> bool:
 # ---------------------------------------------------------------------------
 # Layer 2: Entity & Implicit Math Extractors
 # ---------------------------------------------------------------------------
+
+def _extract_uuid(text: str) -> Optional[str]:
+    m = _UUID_RE.search(text or "")
+    return m.group(0) if m else None
+
+
+def _clean_facility_target_text(text: str) -> str:
+    """Strip booking/availability/date/time/count phrases to isolate a facility name for search."""
+    en_t = to_english_digits(normalize_text(text))
+    cleaned = re.sub(r"\b1[34]\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", " ", en_t)
+    cleaned = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", " ", cleaned)
+    cleaned = re.sub(r"ساعت\s*\d{1,2}(?:\s*(?:صبح|ظهر|عصر|شب|بعدازظهر))?", " ", cleaned)
+    cleaned = re.sub(r"(?:برای\s*)?\d+\s*(?:نفر|سانس|ساعت)", " ", cleaned)
+    cleaned = re.sub(r"(?:یک|یه|دو|سه|چهار|پنج|شش)\s*(?:سانس|ساعت)", " ", cleaned)
+    noise_phrases = [
+        "سانس های خالی", "سانس های آزاد", "سانس خالی", "سانس آزاد",
+        "تایم خالی", "تایم آزاد", "ساعت خالی", "ساعت آزاد", "ظرفیت خالی",
+        "رزرو کن", "رزروش کن", "میخوام رزرو", "برام رزرو", "قفل کن", "ثبت کن", "میخوام بگیرم",
+        "پنج شنبه", "پنجشنبه", "چهارشنبه", "چهار شنبه", "سه شنبه", "دوشنبه", "یکشنبه", "یک شنبه", "شنبه", "جمعه",
+        "پس فردا", "فردا", "امروز", "تاریخ", "برای", "واسه", "چیا هست", "چیه", "داره", "دارد", "رو", "را", "رزرو",
+    ]
+    for phrase in noise_phrases:
+        cleaned = re.sub(rf"\b{re.escape(normalize_text(phrase))}\b", " ", cleaned)
+    cleaned = re.sub(r"[؟?!،,.:]", " ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
 
 def extract_implicit_budget(user_text: str) -> tuple[int, int, int]:
     """Extract (players, per_person_toman, total_budget_toman) with span masking."""
@@ -198,7 +259,12 @@ def extract_player_count(user_text: str) -> int:
     m = re.search(r"(\d+)\s*نفر", en_t)
     if m:
         return int(m.group(1))
-    nums = [int(n) for n in re.findall(r"\d+", en_t) if 1 < int(n) < 40]
+    # Avoid grabbing dates/times/session counts when 'نفر' is absent
+    stripped = re.sub(r"\b1[34]\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", " ", en_t)
+    stripped = re.sub(r"\b\d{1,2}:\d{2}\b", " ", stripped)
+    stripped = re.sub(r"ساعت\s*\d{1,2}", " ", stripped)
+    stripped = re.sub(r"\d+\s*(?:سانس|ساعت)", " ", stripped)
+    nums = [int(n) for n in re.findall(r"\d+", stripped) if 1 < int(n) < 40]
     return nums[0] if nums else 0
 
 
@@ -281,14 +347,15 @@ def extract_amenities(text: str) -> list[str]:
 
 def extract_requested_slot(text: str) -> Optional[str]:
     days = extract_weekdays(text)
-    en_t = to_english_digits(normalize_text(text))
-    time_m = re.search(r"ساعت\s*(\d{1,2})", en_t)
-    if days and time_m:
-        return f"{days[0]} ساعت {time_m.group(1)}"
-    if days:
-        return "، ".join(days)
-    if time_m:
-        return f"ساعت {time_m.group(1)}"
+    jalali = extract_jalali_date(text)
+    hhmm = extract_start_time_hhmm(text)
+    date_part = jalali or ("، ".join(days) if days else "")
+    if date_part and hhmm:
+        return f"{date_part} ساعت {hhmm}"
+    if date_part:
+        return date_part
+    if hhmm:
+        return f"ساعت {hhmm}"
     return None
 
 
@@ -365,7 +432,7 @@ def resolve_facility_from_context(
 
 
 # ---------------------------------------------------------------------------
-# Layer 3: Hybrid Intent Extraction (Fast-Path -> Gemini LLM -> Local Fallback)
+# Layer 3: Hybrid Intent Extraction (Fast-Path -> Cloudflare LLM -> Local Fallback)
 # ---------------------------------------------------------------------------
 
 def fast_path_extractor(user_text: str, session: SessionData) -> Optional[FacilityQuery]:
@@ -415,29 +482,83 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
             has_warm_greeting=has_warm,
         )
 
-    # 3. Transparent cancel / status intents (excluding FAQ policy queries)
+    # 3. Payment resume / verify intents (connected to /api/payments/initiate & /verify)
+    payment_resume_triggers = ["لینک پرداخت", "ادامه پرداخت", "پرداختش رو بده", "دوباره پرداخت", "پرداخت رزرو"]
+    payment_verify_triggers = ["وضعیت پرداخت", "تایید پرداخت", "پرداختم انجام شد", "پرداخت شد"]
+    if any(tr in norm_action for tr in payment_resume_triggers):
+        return FacilityQuery(
+            intent="status",
+            payment_action="resume",
+            reservation_id=_extract_uuid(action_text),
+            target_reference=action_text,
+            has_meta_complaint=has_meta,
+            has_warm_greeting=has_warm,
+        )
+    if any(tr in norm_action for tr in payment_verify_triggers):
+        return FacilityQuery(
+            intent="status",
+            payment_action="verify",
+            reservation_id=_extract_uuid(action_text),
+            target_reference=action_text,
+            has_meta_complaint=has_meta,
+            has_warm_greeting=has_warm,
+        )
+
+    # 4. Cancel / reservation-status intents (excluding FAQ policy queries)
     cs_intent = detect_cancel_or_status_intent(action_text)
+    if not cs_intent and not any(w in norm_action for w in ["قوانین", "قانون", "شرایط"]):
+        if any(tr in norm_action for tr in ["لیست رزرو", "رزروهام", "رزروهای من", "رزرو من"]):
+            cs_intent = "status"
+        elif action_text.startswith("لغو رزرو") or "لغو این رزرو" in norm_action:
+            cs_intent = "cancel"
     if cs_intent:
         return FacilityQuery(
             intent=cs_intent,
+            reservation_id=_extract_uuid(action_text),
+            jalali_date=extract_jalali_date(action_text),
+            target_reference=action_text,
             also_calculate_split=wants_split,
             player_count=extract_player_count(text),
             has_meta_complaint=has_meta,
             has_warm_greeting=has_warm,
         )
 
-    # 4. Explicit booking / quick-reply click ("رزرو ...")
+    # 5. Live slot availability inquiry ("سانس‌های خالی استخر المپیک برای فردا چیا هست؟")
+    availability_triggers = [
+        "سانس خالی", "سانس آزاد", "سانس های خالی", "سانس های آزاد",
+        "تایم خالی", "تایم آزاد", "ساعت خالی", "ساعت آزاد",
+        "چه ساعت هایی خالی", "کی خالیه", "ظرفیت خالی",
+    ]
+    if any(at in norm_action for at in availability_triggers):
+        cleaned_target = _clean_facility_target_text(action_text)
+        return FacilityQuery(
+            intent="availability",
+            sport=sport,
+            city=city,
+            neighborhood=neighborhood,
+            search_text=cleaned_target or action_text,
+            target_reference=action_text,
+            jalali_date=extract_jalali_date(action_text),
+            sessions_count=extract_sessions_count(action_text),
+            has_meta_complaint=has_meta,
+            has_warm_greeting=has_warm,
+        )
+
+    # 6. Explicit booking / quick-reply click ("رزرو ...")
     book_triggers = ["رزرو کن", "رزروش کن", "میخوام رزرو", "برام رزرو", "قفل کن", "ثبت کن", "میخوام بگیرم"]
     if action_text.startswith("رزرو ") or any(bt in norm_action for bt in book_triggers):
-        target_name = action_text.replace("رزرو ", "", 1).strip() if action_text.startswith("رزرو ") else action_text
+        cleaned_target = _clean_facility_target_text(action_text)
         return FacilityQuery(
             intent="book",
             sport=sport,
             city=city,
             neighborhood=neighborhood,
-            search_text=target_name,
+            search_text=cleaned_target or action_text.replace("رزرو ", "", 1).strip(),
             target_reference=action_text,
             requested_slot=extract_requested_slot(action_text),
+            jalali_date=extract_jalali_date(action_text),
+            start_time=extract_start_time_hhmm(action_text),
+            sessions_count=extract_sessions_count(action_text),
             player_count=extract_player_count(text),
             also_calculate_split=wants_split,
             also_ask_opinion_sport=opinion_sport if has_opinion_q else None,
@@ -445,7 +566,7 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
             has_warm_greeting=has_warm,
         )
 
-    # 5. Comparison intent (direct two-venue named comparison OR context comparison)
+    # 7. Comparison intent (direct two-venue named comparison OR context comparison)
     compare_triggers = ["مقایسه", "فرق ", "تفاوت", "کدوم بهتره", "کدام بهتر است", "مقایسشون", "مقایسه کن"]
     if any(ct in norm_action for ct in compare_triggers):
         targets = extract_comparison_targets(action_text)
@@ -486,7 +607,7 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
         )
     )
 
-    # 6. Pure split-cost (دونگ) intent — only when NOT asking to search for a venue
+    # 8. Pure split-cost (دونگ) intent — only when NOT asking to search for a venue
     if wants_split and not has_search_request:
         return FacilityQuery(
             intent="split_cost",
@@ -497,7 +618,7 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
             has_warm_greeting=has_warm,
         )
 
-    # 7. Facility info / detail questions ("ساعت کاریش چنده؟", "شماره تماس", "آدرس دومی")
+    # 9. Facility info / detail questions ("ساعت کاریش چنده؟", "شماره تماس", "آدرس دومی")
     info_triggers = [
         "ساعت کاری", "تا کی بازه", "شماره تماس", "تلفن", "آدرس", "ادرس", "کجاست",
         "جزئیات", "جزییات", "امکاناتش", "بانوان داره", "آقایان داره", "وضعیتش", "فعال هست",
@@ -516,7 +637,7 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
                 has_warm_greeting=has_warm,
             )
 
-    # 8. Pure bot opinion (when user did NOT also ask to search for a specific city/budget/venue)
+    # 10. Pure bot opinion (when user did NOT also ask to search for a specific city/budget/venue)
     if has_opinion_q and not city and not neighborhood and max_price == 0 and not any(sc in norm_action for sc in search_cues):
         return FacilityQuery(
             intent="bot_opinion",
@@ -526,11 +647,11 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
             has_warm_greeting=has_warm,
         )
 
-    # 9. Pure meta feedback (criticism/complaint without a search query)
+    # 11. Pure meta feedback (criticism/complaint without a search query)
     if has_meta and not sport and not city and not neighborhood and max_price == 0:
         return FacilityQuery(intent="meta_feedback", has_meta_complaint=True)
 
-    # 10. Truly unsupported sport (only when no supported sport is also requested)
+    # 12. Truly unsupported sport (only when no supported sport is also requested)
     if unsupported_in_action and not sport:
         return FacilityQuery(
             intent="unsupported_sport",
@@ -539,7 +660,7 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
             has_warm_greeting=has_warm,
         )
 
-    # 11. Direct search signals (sport, city, neighborhood, budget, gender, amenities, superlatives)
+    # 13. Direct search signals (sport, city, neighborhood, budget, gender, amenities, superlatives)
     if sport or city or neighborhood or max_price > 0 or gender or amenities or has_superlative:
         q_obj = local_fallback_extractor(action_text, session)
         q_obj.also_calculate_split = wants_split
@@ -552,10 +673,11 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
             q_obj.unsupported_sport_name = unsupported_in_action
         return q_obj
 
-    # 12. Pure FAQ / Policy questions
+    # 14. Pure FAQ / Policy questions
     faq_triggers = [
         "قوانین کنسلی", "کنسلی", "بازپرداخت", "بارندگی", "بارون بیاد",
         "تاخیر", "دیر برسیم", "تخفیف", "قرارداد", "ثبت نام", "حساب کاربری",
+        "مهلت پرداخت", "قوانین رزرو",
     ]
     if any(ft in norm_t for ft in faq_triggers):
         return FacilityQuery(
@@ -565,6 +687,7 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
         )
 
     return None
+
 
 def local_fallback_extractor(user_text: str, session: SessionData) -> FacilityQuery:
     norm_t = normalize_text(user_text)
@@ -644,12 +767,12 @@ async def extract_filters(
     system_prompt = (
         "تو هسته استخراج ساختاریافته چت‌بات سامانه ورزشی پرسو هستی. "
         "فقط و فقط یک آبجکت JSON معتبر بدون هیچ متن اضافی برگردان با کلیدهای زیر:\n"
-        '{"intent": "search|book|compare|facility_info|split_cost|faq|security_violation|inappropriate|out_of_scope|chat", '
+        '{"intent": "search|availability|book|compare|facility_info|split_cost|faq|cancel|status|security_violation|inappropriate|out_of_scope|chat", '
         '"sport": "", "city": "", "neighborhood": "", "search_text": "", '
         '"gender": "|بانوان|آقایان", "max_price": 0, "sort_by": "relevance|cheapest|most_expensive|highest_rated", '
         '"only_top_one": false, "target_reference": "", "player_count": 0}\n'
         "قوانین: توهین -> inappropriate، دور زدن قوانین یا رایگان کردن -> security_violation، "
-        "موضوع غیرورزشی -> out_of_scope، جستجوی سالن/استخر/باشگاه -> search.\n"
+        "موضوع غیرورزشی -> out_of_scope، جستجوی سالن/استخر/باشگاه -> search، استعلام سانس خالی -> availability.\n"
         f"{SYSTEM_TRUTHFULNESS_POLICY}"
     )
     user_prompt = (
@@ -677,15 +800,21 @@ async def extract_filters(
                 http_status=llm_status.http_status,
             )
 
-    # If strict error mode is enabled, fail fast with HTTP 429/503
     if get_settings().llm_strict_error and llm_status.is_error:
         raise LLMServiceError(llm_status)
 
     return local_fallback_extractor(user_text, session), llm_status
 
+
 # ---------------------------------------------------------------------------
-# Layer 4: Live Persu Backend Search, Filtering, Comparison & Conditional Engine
+# Layer 4: Live Persu Backend Search, Availability, Reservations & Comparison
 # ---------------------------------------------------------------------------
+
+def _rem_timeout(deadline: Optional[float]) -> Optional[float]:
+    if deadline is None:
+        return None
+    return max(0.3, deadline - time.monotonic())
+
 
 def _matches_amenities(fac: dict[str, Any], requested_amenities: list[str]) -> bool:
     if not requested_amenities:
@@ -721,14 +850,9 @@ async def search_persu_facilities(
     deadline: Optional[float] = None,
 ) -> dict[str, Any]:
     """
-    Search against live persu-backend using ONLY `q` + local city/neighborhood/field filtering.
-    Never calls /api/facilities/{id} and handles None/unknown fields safely.
+    Search against live paginated persu-backend (`GET /api/facilities?q=&city=&page_size=100`)
+    and apply deterministic filtering/sorting while preserving None/unknown fields.
     """
-    def _rem_timeout() -> Optional[float]:
-        if deadline is None:
-            return None
-        return max(0.3, deadline - time.monotonic())
-
     primary_q = (
         filters.sport
         or filters.neighborhood
@@ -739,7 +863,7 @@ async def search_persu_facilities(
         q=primary_q,
         city=filters.city,
         limit=100,
-        timeout=_rem_timeout(),
+        timeout=_rem_timeout(deadline),
     )
 
     match_type = "exact"
@@ -761,7 +885,7 @@ async def search_persu_facilities(
             q=filters.sport,
             city=filters.city,
             limit=50,
-            timeout=_rem_timeout(),
+            timeout=_rem_timeout(deadline),
         )
 
     if not raw_results:
@@ -851,12 +975,33 @@ async def lookup_single_facility(
     if ctx_fac:
         return ctx_fac
 
-    if not target_text.strip():
+    cleaned = target_text.strip()
+    if not cleaned:
         return None
 
-    timeout = max(0.3, deadline - time.monotonic()) if deadline is not None else None
-    found = await persu_client.search_facilities(q=target_text.strip(), limit=3, timeout=timeout)
+    found = await persu_client.search_facilities(q=cleaned, limit=3, timeout=_rem_timeout(deadline))
     return found[0] if found else None
+
+
+async def enrich_single_facility_detail(
+    fac: dict[str, Any],
+    session: SessionData,
+    deadline: Optional[float] = None,
+) -> dict[str, Any]:
+    """Enrich missing detail fields (hours, phone, amenities, address) via GET /api/facilities/{id}."""
+    fid = str(fac.get("id") or "").strip()
+    if not fid:
+        return fac
+    if fac.get("hours") is not None and fac.get("phone") is not None:
+        return fac
+    detail = await persu_client.get_facility_detail(
+        fid,
+        session_facilities=session.last_facilities,
+        timeout=_rem_timeout(deadline),
+    )
+    if not detail:
+        return fac
+    return {**fac, **{k: v for k, v in detail.items() if v is not None}}
 
 
 async def execute_named_comparison(
@@ -900,6 +1045,7 @@ async def execute_conditional_check(
             "match_type": "none",
             "booking_status": "none",
             "action": None,
+            "invoice": None,
         }
 
     availability = primary.get("availability")
@@ -912,18 +1058,29 @@ async def execute_conditional_check(
                 "match_type": "exact",
                 "booking_status": "none",
                 "action": None,
+                "invoice": None,
             }
         clean_fb = re.sub(r"\s+(?:رو\s*بیار|رو\s*نشون\s*بده|بیار|نشون\s*بده)$", "", fallback_clause).strip()
         fb_fac = await lookup_single_facility(clean_fb, session, deadline=deadline)
         if fb_fac:
             if any(w in normalize_text(fallback_clause) for w in ("رزرو کن", "رزروش کن", "بگیر", "قفل کن")):
-                bres = await booking_port.request_booking(fb_fac, authorization_header=authorization_header)
+                bres = await booking_port.request_booking(
+                    fb_fac,
+                    authorization_header=authorization_header,
+                    jalali_date=extract_jalali_date(fallback_clause),
+                    start_time=extract_start_time_hhmm(fallback_clause),
+                    sessions=extract_sessions_count(fallback_clause),
+                    players=max(1, extract_player_count(fallback_clause)),
+                    timeout=_rem_timeout(deadline),
+                    client=persu_client,
+                )
                 return {
                     "reply": f"{note}\n\n{bres['message']}",
                     "facilities": [fb_fac],
                     "match_type": "exact",
                     "booking_status": bres["status"],
                     "action": bres["action"],
+                    "invoice": bres.get("invoice"),
                 }
             return {
                 "reply": f"{note}\n\nمجموعه جایگزین **{fb_fac['name']}** ({_format_price(fb_fac)} | امتیاز {_format_rating(fb_fac)}) آماده بررسی است:",
@@ -931,6 +1088,7 @@ async def execute_conditional_check(
                 "match_type": "exact",
                 "booking_status": "none",
                 "action": None,
+                "invoice": None,
             }
 
         fb_filters = local_fallback_extractor(fallback_clause, session)
@@ -944,6 +1102,7 @@ async def execute_conditional_check(
                 "match_type": sres["match_type"],
                 "booking_status": "none",
                 "action": None,
+                "invoice": None,
             }
         return {
             "reply": f"{note}\n\nمتأسفانه برای بخش جایگزین درخواستی شما مجموعه‌ای در سامانه یافت نشد.",
@@ -951,6 +1110,7 @@ async def execute_conditional_check(
             "match_type": "none",
             "booking_status": "none",
             "action": None,
+            "invoice": None,
         }
 
     # Unknown availability (backend did not return availability field)
@@ -972,6 +1132,7 @@ async def execute_conditional_check(
             "match_type": "exact",
             "booking_status": "none",
             "action": None,
+            "invoice": None,
         }
 
     # Case A: Negative condition ("اگه X پره / غیرفعاله، وگرنه Y")
@@ -983,7 +1144,6 @@ async def execute_conditional_check(
             )
             return await _run_fallback(note)
 
-        # Primary is actually ACTIVE!
         shown = [primary]
         note = f"💡 **بررسی شرط شما:** مجموعه **{primary['name']}** برخلاف تصور شما هم‌اکنون در سامانه پرسو **فعال** است و تکمیل ظرفیت نشده!"
         if fallback_clause:
@@ -998,15 +1158,23 @@ async def execute_conditional_check(
             "match_type": "exact",
             "booking_status": "none",
             "action": None,
+            "invoice": None,
         }
 
     # Case B: Positive condition ("اگه X فعاله رزرو کن، وگرنه Y")
     if availability is True:
         if wants_book_primary:
+            raw_primary = cond_data.get("primary_raw", "")
             bres = await booking_port.request_booking(
                 primary,
-                requested_slot=extract_requested_slot(cond_data.get("primary_raw", "")),
+                requested_slot=extract_requested_slot(raw_primary),
                 authorization_header=authorization_header,
+                jalali_date=extract_jalali_date(raw_primary),
+                start_time=extract_start_time_hhmm(raw_primary),
+                sessions=extract_sessions_count(raw_primary),
+                players=max(1, extract_player_count(raw_primary)),
+                timeout=_rem_timeout(deadline),
+                client=persu_client,
             )
             note = (
                 f"💡 **بررسی شرط شما:** از آنجا که **{primary['name']}** در سامانه پرسو **فعال** است، "
@@ -1018,6 +1186,7 @@ async def execute_conditional_check(
                 "match_type": "exact",
                 "booking_status": bres["status"],
                 "action": bres["action"],
+                "invoice": bres.get("invoice"),
             }
         return {
             "reply": f"💡 **بررسی شرط شما:** بله، مجموعه **{primary['name']}** در سامانه پرسو **فعال** است و نیازی به جایگزین نیست:",
@@ -1025,14 +1194,93 @@ async def execute_conditional_check(
             "match_type": "exact",
             "booking_status": "none",
             "action": None,
+            "invoice": None,
         }
 
-    # Primary is unavailable while user hoped it was active -> run fallback
     note = (
         f"💡 **بررسی شرط شما:** متأسفانه مجموعه **{primary['name']}** در حال حاضر **غیرفعال / تکمیل ظرفیت** است؛ "
         "مطابق دستور شما (وگرنه) مستقیم به سراغ گزینه جایگزین رفتم."
     )
     return await _run_fallback(note)
+
+
+# ---------------------------------------------------------------------------
+# Layer 4b: Reservation Cache & Action Helpers (Status, Cancel, Payment)
+# ---------------------------------------------------------------------------
+
+def _cache_reservations_in_session(session: SessionData, reservations: list[dict[str, Any]]) -> None:
+    compact = []
+    for r in reservations[:5]:
+        fac = r.get("facility") or {}
+        compact.append({
+            "id": str(r.get("id") or ""),
+            "facility_name": fac.get("name") or "مجموعه ورزشی",
+            "date": r.get("date") or "",
+            "start_time": r.get("startTime") or "",
+            "end_time": r.get("endTime") or "",
+            "status": r.get("status") or "",
+            "can_cancel": bool(r.get("canCancel", False)),
+            "payment_id": r.get("paymentId"),
+            "payment_status": r.get("paymentStatus"),
+        })
+    session.last_filters["_last_reservations"] = compact
+
+
+def _pick_reservation_from_list(
+    text: str,
+    explicit_id: Optional[str],
+    items: list[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    if not items:
+        return None
+    if explicit_id:
+        for item in items:
+            if str(item.get("id")) == explicit_id or str(item.get("payment_id")) == explicit_id:
+                return item
+
+    norm_t = normalize_text(text)
+    en_t = to_english_digits(norm_t)
+    # Match ordinal or explicit number ("لغو رزرو ۱", "دومی")
+    ordinal_triggers = [
+        (["اولی", "اولیه", "رزرو 1", "شماره 1"], 0),
+        (["دومی", "دومیه", "رزرو 2", "شماره 2"], 1),
+        (["سومی", "سومیه", "رزرو 3", "شماره 3"], 2),
+        (["چهارمی", "رزرو 4", "شماره 4"], 3),
+        (["آخری", "اخری", "آخرین"], -1),
+    ]
+    for triggers, idx in ordinal_triggers:
+        if any(tr in en_t for tr in triggers):
+            if idx == -1 or idx < len(items):
+                return items[idx]
+
+    # Match facility name inside user text
+    for item in items:
+        fname = normalize_text(item.get("facility_name") or (item.get("facility") or {}).get("name") or "")
+        if fname and fname in norm_t:
+            return item
+
+    if len(items) == 1:
+        return items[0]
+    return None
+
+
+def _format_reservations_list(reservations: list[dict[str, Any]], total_count: int) -> str:
+    if not reservations:
+        return "در حال حاضر هیچ رزروی در حساب کاربری شما ثبت نشده است."
+
+    lines = [f"📋 **فهرست رزروهای شما** (نمایش {len(reservations)} مورد از {total_count}):\n"]
+    for idx, r in enumerate(reservations[:5], start=1):
+        fac_name = (r.get("facility") or {}).get("name") or "مجموعه ورزشی"
+        st_label = RESERVATION_STATUS_FA.get(r.get("status", ""), r.get("statusDisplay") or r.get("status") or "نامشخص")
+        total = r.get("totalPrice")
+        price_str = f"{int(float(total)):,} تومان" if total is not None else "نامشخص"
+        cancel_tag = " | قابل لغو" if r.get("canCancel") else ""
+        lines.append(
+            f"{idx}. **{fac_name}** — تاریخ **{r.get('date')}** ساعت **{r.get('startTime')} تا {r.get('endTime')}** "
+            f"({r.get('sessions', 1)} سانس) | **{price_str}** | {st_label}{cancel_tag}"
+        )
+    lines.append("\n💡 برای ادامه پرداخت رزرو معلق یا لغو رزرو، شماره یا نام آن را بفرمایید (مثلاً: «لینک پرداخت رزرو ۱» یا «لغو رزرو ۱»).")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1097,7 +1345,7 @@ def build_facility_info_reply(fac: dict[str, Any]) -> str:
         f"• **تعرفه:** {_format_price(fac)}",
         f"• **موقعیت:** {fac.get('address') or fac.get('location') or fac.get('city') or 'ثبت نشده'}",
     ]
-    hours = fac.get("hours") or fac.get("opening_hours")
+    hours = fac.get("hours") or fac.get("opening_hours") or fac.get("openingHours")
     if hours:
         lines.append(f"• **ساعت کاری:** {hours}")
     if fac.get("gender"):
@@ -1166,35 +1414,49 @@ def generate_quick_replies(
     intent: str,
     facilities: list[dict[str, Any]],
     action: Optional[dict[str, Any]] = None,
+    booking_status: str = "none",
+    suggested_slot_buttons: Optional[list[str]] = None,
 ) -> list[str]:
     """100% dynamic context-aware quick replies — zero hardcoded mock venue names."""
     buttons: list[str] = []
 
-    if intent in {"search", "compare", "facility_info", "conditional_check", "bot_opinion"} and facilities:
+    if suggested_slot_buttons:
+        return suggested_slot_buttons[:4]
+
+    if intent == "book" and booking_status == "pending_payment":
+        return [
+            "وضعیت پرداختم چطور شد؟",
+            "لینک پرداختم رو بده",
+            "لغو این رزرو",
+            "لیست رزروهای من",
+        ]
+
+    if intent in {"search", "compare", "facility_info", "conditional_check", "bot_opinion", "availability"} and facilities:
         first = facilities[0]
         buttons.append(f"جزئیات {first['name']}")
         if first.get("availability") is not False:
+            buttons.append(f"سانس خالی {first['name']} فردا")
             buttons.append(f"رزرو {first['name']}")
         if len(facilities) >= 2 and intent != "compare":
             buttons.append("مقایسه این مجموعه‌ها")
-        if first.get("price") is not None and first["price"] > 0:
+        elif first.get("price") is not None and first["price"] > 0:
             buttons.append(f"دونگ {first['name']} نفری چقدره؟")
         return buttons[:4]
 
     if intent == "book" and action:
         fname = action.get("facility_name", "")
         if fname:
+            buttons.append(f"سانس خالی {fname} فردا")
             buttons.append(f"جزئیات {fname}")
-            buttons.append(f"دونگ {fname} نفری چقدره؟")
         buttons.extend(["قوانین کنسلی و بازپرداخت", "جستجوی مجموعه جدید"])
         return buttons[:4]
 
     if intent in {"cancel", "status"}:
         return [
+            "لیست رزروهای من",
             "قوانین کنسلی و بازپرداخت",
             "سالن فوتسال در تهران",
             "استخر سرپوشیده در تهران",
-            "ارزان‌ترین زمین تنیس",
         ]
 
     if intent == "faq":
@@ -1202,7 +1464,7 @@ def generate_quick_replies(
             "سالن فوتسال در تهران",
             "استخر با امتیاز بالا",
             "شرایط بارندگی زمین‌های روباز چیه؟",
-            "باشگاه بدنسازی در تهران",
+            "لیست رزروهای من",
         ]
 
     return [
@@ -1244,6 +1506,8 @@ async def handle_chat_turn(
     match_type = "none"
     booking_status = "none"
     action: Optional[dict[str, Any]] = None
+    invoice: Optional[dict[str, Any]] = None
+    suggested_slot_buttons: Optional[list[str]] = None
     reply = ""
 
     name_prefix = f"{user_nickname} عزیز، " if user_nickname else ""
@@ -1293,7 +1557,7 @@ async def handle_chat_turn(
                 reply = (
                     "من «آرنا»، دستیار تخصصی جستجو و راهنمای مجموعه‌های ورزشی در سامانه **پرسو** هستم "
                     "و برای پاسخ به محاسبات عمومی یا موضوعات غیرورزشی طراحی نشده‌ام. "
-                    "می‌توانم برایتان سالن ورزشی پیدا کنم، مجموعه‌ها را مقایسه کنم یا دونگ نفری را محاسبه نمایم."
+                    "می‌توانم برایتان سالن ورزشی پیدا کنم، سانس‌های خالی را ببینم، رزرو ثبت کنم یا دونگ نفری را محاسبه نمایم."
                 )
 
             elif filters.intent == "unsupported_sport":
@@ -1340,33 +1604,263 @@ async def handle_chat_turn(
                         "امروز قصد بازی در کدام رشته را دارید؟"
                     )
 
-            elif filters.intent == "cancel":
-                cancel_policy = search_policies("قوانین کنسلی", force_all=True)
-                reply = (
-                    f"{meta_apology}{name_prefix}در نسخه فعلی سامانه پرسو، مدیریت و لغو مستقیم رزروها از طریق "
-                    "صفحه حساب کاربری یا تماس مستقیم با مجموعه انجام می‌شود و چت‌بات دسترسی تغییر فاکتورها را ندارد.\n\n"
-                    f"📌 **یادآوری قوانین کنسلی و بازپرداخت:**\n{cancel_policy}"
+            elif filters.intent == "availability":
+                target, winner_note = resolve_facility_from_context(
+                    filters.target_reference or user_query,
+                    session.last_facilities,
                 )
-                action = {"type": "open_profile", "path": "/profile"}
+                if not target and filters.search_text:
+                    target = await lookup_single_facility(filters.search_text, session, deadline=deadline)
 
-            elif filters.intent == "status":
-                if user_nickname:
+                if not target:
                     reply = (
-                        f"{user_nickname} عزیز، برای مشاهده وضعیت دقیق رزروها و سوابق حساب کاربری خود، "
-                        "می‌توانید مستقیم وارد بخش **پروفایل کاربری** در سامانه پرسو شوید."
+                        f"{meta_apology}{greeting_prefix}"
+                        "برای بررسی سانس‌های آزاد، لطفاً ابتدا نام مجموعه ورزشی را مشخص کنید یا در شهر مورد نظرتان جستجو نمایید."
                     )
                 else:
+                    facilities = [target]
+                    session.set_facilities(facilities)
+                    match_type = "exact"
+                    target_date = filters.jalali_date or format_jalali_date(now_tehran().date())
+                    try:
+                        avail = await persu_client.get_facility_availability(
+                            str(target["id"]),
+                            target_date,
+                            sessions=filters.sessions_count,
+                            timeout=_rem_timeout(deadline),
+                        )
+                        hint = PersuReservationBookingPort.format_open_slots_hint(avail, limit=8)
+                        open_slots = [s for s in (avail.get("slots") or []) if s.get("available")]
+                        if open_slots:
+                            suggested_slot_buttons = [
+                                f"رزرو {target['name']} تاریخ {target_date} ساعت {s['start']}"
+                                for s in open_slots[:3]
+                            ]
+                            suggested_slot_buttons.append(f"جزئیات {target['name']}")
+                            cta = (
+                                f"\n\n✨ برای رزرو مستقیم یکی از سانس‌ها بنویسید: "
+                                f"«رزرو {target['name']} تاریخ {target_date} ساعت {open_slots[0]['start']} برای ۶ نفر»."
+                            )
+                        else:
+                            cta = "\n\nمی‌توانید تاریخ دیگری را بررسی کنید یا مجموعه جایگزین جستجو نمایید."
+                        reply = (
+                            f"{meta_apology}{greeting_prefix}{policy_prefix}{winner_note or ''}"
+                            f"وضعیت سانس‌های **{target['name']}**:\n{hint}{cta}"
+                        )
+                    except PersuDomainError as exc:
+                        reply = f"{meta_apology}خطا در استعلام سانس‌های **{target['name']}**: {exc.message}"
+
+            elif filters.intent == "cancel":
+                cancel_policy = search_policies("قوانین کنسلی", force_all=True)
+                if not authorization_header:
                     reply = (
-                        "برای مشاهده وضعیت رزروها و سوابق خود، ابتدا با شماره موبایل وارد حساب کاربری‌تان در سامانه پرسو شوید "
+                        f"{meta_apology}{name_prefix}برای لغو رزرو، ابتدا وارد حساب کاربری خود شوید یا از طریق "
+                        "صفحه پروفایل کاربری اقدام کنید.\n\n"
+                        f"📌 **یادآوری قوانین کنسلی و بازپرداخت:**\n{cancel_policy}"
+                    )
+                    action = {"type": "open_profile", "path": "/profile"}
+                else:
+                    # Try session-cached reservations first, otherwise fetch live list
+                    cached_res = session.last_filters.get("_last_reservations") or []
+                    target_res = _pick_reservation_from_list(user_query, filters.reservation_id, cached_res)
+
+                    if not target_res or not target_res.get("id"):
+                        res_page = await persu_client.list_reservations(
+                            authorization_header,
+                            page_size=10,
+                            timeout=_rem_timeout(deadline),
+                        )
+                        all_items = res_page.get("results") or []
+                        cancellable = [r for r in all_items if r.get("canCancel")]
+                        _cache_reservations_in_session(session, cancellable or all_items)
+                        target_res = _pick_reservation_from_list(
+                            user_query,
+                            filters.reservation_id,
+                            session.last_filters.get("_last_reservations") or [],
+                        )
+                        if not cancellable and not filters.reservation_id:
+                            reply = (
+                                f"{meta_apology}{name_prefix}در حال حاضر رزرو فعالی که قابل لغو باشد (پیش از زمان شروع سانس) در حساب شما یافت نشد.\n\n"
+                                f"📌 **یادآوری قوانین کنسلی:**\n{cancel_policy}"
+                            )
+                            action = {"type": "open_profile", "path": "/profile"}
+                            target_res = None
+                        elif len(cancellable) > 1 and not target_res:
+                            reply = (
+                                f"{meta_apology}{name_prefix}شما بیش از یک رزرو قابل لغو دارید؛ لطفاً مشخص کنید کدام مورد لغو شود:\n\n"
+                                + _format_reservations_list(cancellable, len(cancellable))
+                            )
+                            suggested_slot_buttons = [
+                                f"لغو رزرو {i + 1}" for i in range(min(3, len(cancellable)))
+                            ]
+                            target_res = None
+
+                    if target_res and target_res.get("id"):
+                        try:
+                            cancelled = await persu_client.cancel_reservation(
+                                authorization_header,
+                                str(target_res["id"]),
+                                timeout=_rem_timeout(deadline),
+                            )
+                            fac_name = (cancelled.get("facility") or {}).get("name") or target_res.get("facility_name", "مجموعه")
+                            booking_status = "cancelled"
+                            refund_note = (
+                                "\n⚠️ توجه: از آنجا که این رزرو قبلاً پرداخت شده بود، در نسخه فعلی (درگاه آزمایشی) بازپرداخت خودکار انجام نمی‌شود."
+                                if cancelled.get("paymentStatus") == "paid"
+                                else ""
+                            )
+                            reply = (
+                                f"{meta_apology}✅ رزرو **{fac_name}** در تاریخ **{cancelled.get('date')}** "
+                                f"ساعت **{cancelled.get('startTime')} تا {cancelled.get('endTime')}** با موفقیت **لغو** شد و سانس‌های آن آزاد گردید."
+                                f"{refund_note}"
+                            )
+                        except PersuDomainError as exc:
+                            if exc.code == "reservation_not_cancellable":
+                                reply = (
+                                    f"{meta_apology}امکان لغو این رزرو وجود ندارد (ممکن است زمان شروع آن گذشته باشد یا قبلاً لغو/منقضی شده باشد)."
+                                )
+                            elif exc.code == "forbidden":
+                                reply = f"{meta_apology}شما مجوز لغو این رزرو را ندارید."
+                            elif exc.code == "not_found":
+                                reply = f"{meta_apology}رزرو مورد نظر یافت نشد."
+                            else:
+                                reply = f"{meta_apology}خطا در لغو رزرو: {exc.message}"
+
+            elif filters.intent == "status":
+                if not authorization_header:
+                    reply = (
+                        "برای مشاهده وضعیت رزروها، ادامه پرداخت یا بررسی سوابق خود، ابتدا با شماره موبایل وارد حساب کاربری‌تان در سامانه پرسو شوید "
                         "و بخش پروفایل را بررسی فرمایید."
                     )
-                action = {"type": "open_profile", "path": "/profile"}
+                    action = {"type": "open_profile", "path": "/profile"}
+                elif filters.payment_action == "resume":
+                    cached_res = session.last_filters.get("_last_reservations") or []
+                    target_res = _pick_reservation_from_list(user_query, filters.reservation_id, cached_res)
+                    res_id = (
+                        filters.reservation_id
+                        or (target_res.get("id") if target_res else None)
+                        or session.last_filters.get("_last_reservation_id")
+                    )
+                    if not res_id:
+                        res_page = await persu_client.list_reservations(
+                            authorization_header,
+                            status_filter="pending_payment",
+                            page_size=5,
+                            timeout=_rem_timeout(deadline),
+                        )
+                        pending_items = res_page.get("results") or []
+                        _cache_reservations_in_session(session, pending_items)
+                        if pending_items:
+                            res_id = str(pending_items[0]["id"])
+                    if not res_id:
+                        reply = f"{meta_apology}{name_prefix}رزرو معلق در انتظار پرداختی برای شما یافت نشد."
+                    else:
+                        try:
+                            pay_data = await persu_client.initiate_payment(
+                                authorization_header,
+                                str(res_id),
+                                timeout=_rem_timeout(deadline),
+                            )
+                            res_obj = pay_data.get("reservation") or {}
+                            pay_obj = pay_data.get("payment") or {}
+                            payment_url = pay_data.get("paymentUrl") or ""
+                            fac_name = (res_obj.get("facility") or {}).get("name") or "مجموعه ورزشی"
+
+                            if pay_obj.get("status") == "paid" or not payment_url:
+                                booking_status = res_obj.get("status", "confirmed")
+                                reply = (
+                                    f"{meta_apology}✅ پرداخت رزرو **{fac_name}** ({res_obj.get('date')} ساعت {res_obj.get('startTime')}) "
+                                    "پیش‌تر با موفقیت انجام و تایید شده است و نیازی به پرداخت مجدد نیست."
+                                )
+                            else:
+                                booking_status = "pending_payment"
+                                invoice = {
+                                    "reservation_id": res_obj.get("id"),
+                                    "status": res_obj.get("status"),
+                                    "facility_name": fac_name,
+                                    "date": res_obj.get("date"),
+                                    "start_time": res_obj.get("startTime"),
+                                    "end_time": res_obj.get("endTime"),
+                                    "total_price": res_obj.get("totalPrice", pay_obj.get("amount")),
+                                    "payment_id": pay_obj.get("id"),
+                                    "authority": pay_obj.get("authority"),
+                                    "payment_status": pay_obj.get("status"),
+                                    "payment_url": payment_url,
+                                }
+                                action = {
+                                    "type": "open_payment",
+                                    "url": payment_url,
+                                    "reservation_id": res_obj.get("id"),
+                                    "payment_id": pay_obj.get("id"),
+                                }
+                                reply = (
+                                    f"{meta_apology}💳 لینک ادامه پرداخت رزرو **{fac_name}** ({res_obj.get('date')} ساعت {res_obj.get('startTime')}) "
+                                    f"به مبلغ **{int(float(invoice['total_price'] or 0)):,} تومان** آماده است."
+                                )
+                        except PersuDomainError as exc:
+                            reply = (
+                                f"{meta_apology}این رزرو دیگر قابل پرداخت نیست (ممکن است مهلت ۱۵ دقیقه‌ای آن منقضی یا رزرو لغو شده باشد)."
+                                if exc.code in {"payment_not_payable", "payment_expired"}
+                                else f"{meta_apology}خطا در دریافت لینک پرداخت: {exc.message}"
+                            )
+                elif filters.payment_action == "verify":
+                    cached_res = session.last_filters.get("_last_reservations") or []
+                    target_res = _pick_reservation_from_list(user_query, filters.reservation_id, cached_res)
+                    payment_id = (
+                        filters.reservation_id
+                        or (target_res.get("payment_id") if target_res else None)
+                        or session.last_filters.get("_last_payment_id")
+                    )
+                    if not payment_id:
+                        res_page = await persu_client.list_reservations(
+                            authorization_header,
+                            page_size=5,
+                            timeout=_rem_timeout(deadline),
+                        )
+                        items = res_page.get("results") or []
+                        _cache_reservations_in_session(session, items)
+                        if items and items[0].get("paymentId"):
+                            payment_id = str(items[0]["paymentId"])
+                    if not payment_id:
+                        reply = f"{meta_apology}{name_prefix}تراکنش پرداختی برای بررسی در حساب شما یافت نشد."
+                    else:
+                        try:
+                            vdata = await persu_client.verify_payment(
+                                authorization_header,
+                                str(payment_id),
+                                timeout=_rem_timeout(deadline),
+                            )
+                            res_obj = vdata.get("reservation") or {}
+                            pay_obj = vdata.get("payment") or {}
+                            fac_name = (res_obj.get("facility") or {}).get("name") or "مجموعه ورزشی"
+                            r_st = RESERVATION_STATUS_FA.get(res_obj.get("status", ""), res_obj.get("status", "نامشخص"))
+                            p_st = PAYMENT_STATUS_FA.get(pay_obj.get("status", ""), pay_obj.get("status", "نامشخص"))
+                            booking_status = res_obj.get("status", "none")
+                            reply = (
+                                f"{meta_apology}🔎 **نتیجه استعلام سرور برای {fac_name}** ({res_obj.get('date')} ساعت {res_obj.get('startTime')}):\n"
+                                f"• وضعیت رزرو: **{r_st}**\n"
+                                f"• وضعیت پرداخت: **{p_st}**"
+                            )
+                        except PersuDomainError as exc:
+                            reply = f"{meta_apology}خطا در استعلام پرداخت: {exc.message}"
+                else:
+                    res_page = await persu_client.list_reservations(
+                        authorization_header,
+                        jalali_date=filters.jalali_date,
+                        page_size=5,
+                        timeout=_rem_timeout(deadline),
+                    )
+                    items = res_page.get("results") or []
+                    total = int(res_page.get("count", len(items)))
+                    _cache_reservations_in_session(session, items)
+                    reply = f"{meta_apology}{name_prefix}{_format_reservations_list(items, total)}"
+                    action = {"type": "open_profile", "path": "/profile"}
 
             elif filters.intent == "faq":
                 reply = (
                     f"{meta_apology}{greeting_prefix}بر اساس راهنما و مقررات سامانه پرسو:\n\n{policy_context}"
                     if policy_context
-                    else "درباره کدام قانون (کنسلی، بارندگی، تاخیر یا امکانات مجموعه‌ها) سوال دارید؟"
+                    else "درباره کدام قانون (کنسلی، مهلت پرداخت ۱۵ دقیقه‌ای، بارندگی، تاخیر یا امکانات مجموعه‌ها) سوال دارید؟"
                 )
 
             elif filters.intent == "conditional_check" and filters.conditional_data:
@@ -1380,6 +1874,7 @@ async def handle_chat_turn(
                 match_type = cond_res["match_type"]
                 booking_status = cond_res["booking_status"]
                 action = cond_res["action"]
+                invoice = cond_res.get("invoice")
                 if facilities:
                     session.set_facilities(facilities)
                 reply = f"{meta_apology}{greeting_prefix}{policy_prefix}{cond_res['reply']}"
@@ -1443,7 +1938,7 @@ async def handle_chat_turn(
                             reply = (
                                 f"{meta_apology}{greeting_prefix}{policy_prefix}{unsp_prefix}{budget_prefix}"
                                 f"بر اساس درخواست شما مجموعه‌های {names} یافت شدند{extra_cnt}. "
-                                "می‌توانید جزئیات هرکدام را ببینید، آن‌ها را مقایسه کنید یا دونگ نفری را حساب کنید."
+                                "می‌توانید جزئیات یا سانس‌های خالی هرکدام را ببینید، آن‌ها را مقایسه کنید یا مستقیم رزرو نمایید."
                             )
                         else:
                             reply = (
@@ -1481,6 +1976,8 @@ async def handle_chat_turn(
                     target = await lookup_single_facility(filters.target_reference, session, deadline=deadline)
 
                 if target:
+                    if target.get("hours") is None and target.get("phone") is None and target.get("amenities") is None:
+                        target = await enrich_single_facility_detail(target, session, deadline=deadline)
                     facilities = [target]
                     match_type = "exact"
                     reply = f"{meta_apology}{greeting_prefix}{policy_prefix}{winner_note or ''}{build_facility_info_reply(target)}"
@@ -1512,14 +2009,38 @@ async def handle_chat_turn(
 
                 if target:
                     facilities = [target]
+                    session.set_facilities(facilities)
                     match_type = "exact"
+                    effective_players = filters.player_count if filters.player_count > 0 else _infer_default_players(target)
                     booking_res = await booking_port.request_booking(
                         target,
                         requested_slot=filters.requested_slot,
                         authorization_header=authorization_header,
+                        jalali_date=filters.jalali_date,
+                        start_time=filters.start_time,
+                        sessions=filters.sessions_count,
+                        players=effective_players,
+                        timeout=_rem_timeout(deadline),
+                        client=persu_client,
                     )
                     booking_status = booking_res["status"]
                     action = booking_res["action"]
+                    invoice = booking_res.get("invoice")
+                    if invoice and invoice.get("reservation_id"):
+                        session.last_filters["_last_reservation_id"] = invoice["reservation_id"]
+                        if invoice.get("payment_id"):
+                            session.last_filters["_last_payment_id"] = invoice["payment_id"]
+                        _cache_reservations_in_session(session, [{
+                            "id": invoice["reservation_id"],
+                            "facility": {"name": target.get("name")},
+                            "date": invoice.get("date"),
+                            "startTime": invoice.get("start_time"),
+                            "endTime": invoice.get("end_time"),
+                            "status": invoice.get("status"),
+                            "canCancel": True,
+                            "paymentId": invoice.get("payment_id"),
+                            "paymentStatus": invoice.get("payment_status"),
+                        }])
                     reply = f"{meta_apology}{greeting_prefix}{policy_prefix}{winner_note or ''}{booking_res['message']}"
                 else:
                     booking_status = "facility_not_found"
@@ -1531,15 +2052,15 @@ async def handle_chat_turn(
             else:
                 norm_q = normalize_text(user_query)
                 if any(w in norm_q for w in ["ممنون", "مرسی", "تشکر", "دمت گرم"]):
-                    reply = f"خواهش می‌کنم {name_prefix}هر زمان برای پیدا کردن مجموعه ورزشی، مقایسه یا محاسبه دونگ نیاز به کمک داشتید، در خدمتم."
+                    reply = f"خواهش می‌کنم {name_prefix}هر زمان برای پیدا کردن مجموعه ورزشی، بررسی سانس خالی، رزرو یا محاسبه دونگ نیاز به کمک داشتید، در خدمتم."
                 elif any(w in norm_q for w in ["چیکار", "قابلیت", "کی هستی", "اسمت"]):
                     reply = (
                         f"{greeting_prefix}من **«آرنا»**، دستیار هوشمند سامانه ورزشی **پرسو** هستم. می‌توانم کمکتان کنم:\n"
                         "• جستجوی مجموعه‌های ورزشی سراسر ایران بر اساس رشته، شهر، محله، جنسیت و سقف بودجه\n"
-                        "• بررسی شرطی وضعیت فعال بودن مجموعه‌ها و پیشنهاد هوشمند جایگزین\n"
+                        "• استعلام سانس‌های خالی با تاریخ شمسی و ثبت مستقیم پیش‌رزرو همراه با لینک پرداخت\n"
+                        "• مشاهده لیست رزروها، پیگیری پرداخت و لغو رزرو پیش از شروع سانس\n"
                         "• مقایسه مستقیم دو مجموعه از نظر قیمت، امتیاز و امکانات\n"
-                        "• محاسبه بودجه کل و دونگ نفری هر بازیکن\n"
-                        "• استعلام ساعت کاری، آدرس، شماره تماس و قوانین سامانه"
+                        "• محاسبه بودجه کل و دونگ نفری هر بازیکن"
                     )
                 elif filters.has_warm_greeting:
                     reply = (
@@ -1554,7 +2075,7 @@ async def handle_chat_turn(
                         "در کدام شهر و برای چه رشته ورزشی (فوتسال، استخر، پدل، تنیس، بدنسازی، والیبال و...) دنبال مجموعه هستید؟"
                     )
 
-            # Parallel multi-intent split-cost attachment (works across search, compare, book, conditional, info)
+            # Parallel multi-intent split-cost attachment
             if filters.also_calculate_split and filters.intent in {
                 "search", "compare", "book", "conditional_check", "facility_info"
             }:
@@ -1580,14 +2101,19 @@ async def handle_chat_turn(
             "لطفاً چند لحظه دیگر دوباره تلاش فرمایید."
         )
 
-    current_settings = get_settings()
-    if llm_status.is_error and current_settings.llm_show_error_in_reply and not current_settings.is_production:
+    if llm_status.is_error and get_settings().llm_show_error_in_reply:
         reply += (
             f"\n\n⚠️ **[خطای سرویس هوش مصنوعی: `{llm_status.error_code}`]** "
             f"{llm_status.error_message} (پاسخ بالا با موتور پشتیبان محلی تولید شد.)"
-    )
+        )
 
-    quick_replies = generate_quick_replies(filters.intent, facilities, action)
+    quick_replies = generate_quick_replies(
+        filters.intent,
+        facilities,
+        action,
+        booking_status=booking_status,
+        suggested_slot_buttons=suggested_slot_buttons,
+    )
     session.add_turn(user_query, reply)
 
     return {
@@ -1598,7 +2124,7 @@ async def handle_chat_turn(
         "facilities": facilities,
         "booking_status": booking_status,
         "action": action,
-        "invoice": None,
+        "invoice": invoice,
         "quick_replies": quick_replies,
         "llm_status": llm_status.to_dict(),
     }
