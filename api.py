@@ -297,6 +297,52 @@ async def chat_endpoint(
     }
 
 
+@router.get("/api/chat/sessions", tags=["Chat"])
+async def list_sessions_endpoint(
+    limit: int = 20,
+    identity: CallerIdentity = Depends(resolve_caller_identity),
+) -> dict[str, Any]:
+    """List saved conversation sessions for the authenticated user or guest device."""
+    safe_limit = min(30, max(1, limit))
+    sessions = await session_store.list_sessions(
+        user_id=identity.user_id,
+        device_id=identity.device_id,
+        limit=safe_limit,
+    )
+    return {"status": "success", "sessions": sessions}
+
+
+@router.get("/api/chat/sessions/{session_id}", tags=["Chat"])
+async def get_session_endpoint(
+    session_id: uuid.UUID,
+    identity: CallerIdentity = Depends(resolve_caller_identity),
+) -> dict[str, Any]:
+    """Retrieve stored messages and context for a previously saved conversation."""
+    clean_id = str(session_id)
+    existing = await session_store.get_existing(clean_id, user_id=identity.user_id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="گفت‌وگوی مورد نظر یافت نشد یا منقضی شده است.",
+        )
+    if identity.user_id is None:
+        if not identity.device_id or (existing.device_id and existing.device_id != identity.device_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="شما مجاز به مشاهده این گفت‌وگو نیستید.",
+            )
+    return {
+        "status": "success",
+        "session_id": clean_id,
+        "data": {
+            "title": existing.title,
+            "updated_at": existing.updated_at,
+            "messages": existing.messages,
+            "facilities": existing.last_facilities,
+        },
+    }
+
+
 @router.delete(
     "/api/chat/sessions/{session_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -323,9 +369,8 @@ async def clear_session_endpoint(
                 detail="شما مجاز به حذف این نشست نیستید.",
             )
 
-    await session_store.clear(clean_id, user_id=identity.user_id)
+    await session_store.clear(clean_id, user_id=identity.user_id, device_id=identity.device_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
-
 
 def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
     """Build and configure the FastAPI application from runtime settings."""

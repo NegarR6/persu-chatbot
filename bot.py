@@ -863,7 +863,7 @@ def _matches_gender(fac: dict[str, Any], gender: str) -> bool:
         return any(w in blob for w in ["آقایان", "اقایان", "مردانه", "مشترک", "هر دو"])
     return True
 
-
+MIN_REALISTIC_PRICE_TOMAN = 10_000
 async def search_persu_facilities(
     filters: FacilityQuery,
     deadline: Optional[float] = None,
@@ -919,7 +919,10 @@ async def search_persu_facilities(
 
     if filters.max_price > 0:
         budget_matches = [
-            f for f in filtered if f.get("price") is not None and 0 < f["price"] <= filters.max_price
+            f
+            for f in filtered
+            if f.get("price") is not None
+            and MIN_REALISTIC_PRICE_TOMAN <= f["price"] <= filters.max_price
         ]
         if budget_matches:
             filtered = budget_matches
@@ -927,7 +930,8 @@ async def search_persu_facilities(
             near_matches = [
                 f
                 for f in filtered
-                if f.get("price") is not None and 0 < f["price"] <= filters.max_price * 1.3
+                if f.get("price") is not None
+                and MIN_REALISTIC_PRICE_TOMAN <= f["price"] <= filters.max_price * 1.3
             ]
             if near_matches:
                 match_type = "alternative"
@@ -940,8 +944,8 @@ async def search_persu_facilities(
         filtered = sorted(
             filtered,
             key=lambda f: (
-                f.get("price") is None or f["price"] <= 0,
-                f["price"] if (f.get("price") is not None and f["price"] > 0) else float("inf"),
+                f.get("price") is None or f["price"] < MIN_REALISTIC_PRICE_TOMAN,
+                f["price"] if (f.get("price") is not None and f["price"] >= MIN_REALISTIC_PRICE_TOMAN) else float("inf"),
                 -(f["rating"] if f.get("rating") is not None else -1.0),
             ),
         )
@@ -949,8 +953,8 @@ async def search_persu_facilities(
         filtered = sorted(
             filtered,
             key=lambda f: (
-                f.get("price") is None or f["price"] <= 0,
-                -(f["price"] if (f.get("price") is not None and f["price"] > 0) else 0.0),
+                f.get("price") is None or f["price"] < MIN_REALISTIC_PRICE_TOMAN,
+                -(f["price"] if (f.get("price") is not None and f["price"] >= MIN_REALISTIC_PRICE_TOMAN) else 0.0),
                 -(f["rating"] if f.get("rating") is not None else -1.0),
             ),
         )

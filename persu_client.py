@@ -108,10 +108,10 @@ class PersuAPIClient:
         self.facilities_timeout = settings.persu_facilities_timeout
         self.timeout = httpx.Timeout(
             timeout=settings.persu_http_timeout,
-            connect=2.0,
-            read=5.0,
-            write=3.0,
-            pool=2.0,
+            connect=3.0,
+            read=settings.persu_http_timeout,
+            write=5.0,
+            pool=3.0,
         )
         self.limits = httpx.Limits(max_keepalive_connections=20, max_connections=50)
         self._client: Optional[httpx.AsyncClient] = client

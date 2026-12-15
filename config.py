@@ -27,9 +27,9 @@ class Settings(BaseSettings):
 
     # Persu Backend & Latency Budget
     persu_backend_url: str = "https://api.persu.fpna.ir"
-    persu_http_timeout: float = 5.0
-    persu_me_timeout: float = 3.0
-    persu_facilities_timeout: float = 4.0
+    persu_http_timeout: float = 12.0
+    persu_me_timeout: float = 4.0
+    persu_facilities_timeout: float = 10.0
     chat_request_budget_seconds: float = 24.0
 
     # Redis Session Store
