@@ -74,6 +74,8 @@ flowchart LR
 - **Neuron-Saving Fast-Path:** Roughly 70–80% of common sports queries execute deterministically at **0 neuron cost**, preserving Cloudflare's 10,000 daily free neurons.
 - **Quota & Error Visibility:** Explicitly differentiates `llm_quota_exhausted` (`429/4006`), `llm_rate_limited` (`429`), `llm_auth_error` (`401/403`), `llm_timeout`, and `llm_unconfigured`. Supports both graceful fallback with inline diagnostics (`LLM_SHOW_ERROR_IN_REPLY`) and fail-fast HTTP `429`/`503` mode (`LLM_STRICT_ERROR=true`).
 - **Rich Persian Reasoning:** Implicit budget math (*"ما ۵ نفریم نفری ۸۰ تومن داریم"* → `max_price: 400,000`), per-player cost splitting (*دونگ*), $O(1)$ ordinal/attribute coreference (*"اولی"*, *"ارزون‌تره"*), two-venue named comparison, conditional availability branching (*"اگه X پره، وگرنه Y"*), and unsupported-sport detection.
+- **Multi-Session History & Guided Clarification:** Indexes up to 30 recent conversations per user/device in Redis (`GET /api/chat/sessions`), asks targeted slot-filling questions for underspecified queries (e.g., bare `"استخر"`), and expands Tehran regional queries (*غرب/شرق/شمال/جنوب تهران*) into neighborhood matches.
+
 
 ### Live `persu-backend` Integration (Pagination, Availability & Reservations)
 - **DRF Pagination Contract:** Consumes `GET /api/facilities` with `q`, `city`, `type`, `page`, and `page_size` (capped at `100`) under the `{count, next, previous, results}` envelope, while maintaining zero-downtime backward compatibility with legacy `{facilities}` payloads.
@@ -130,7 +132,10 @@ All endpoints return the standard Persu error envelope on failure:
 | `GET` | `/healthz` | None | Fast liveness probe (`{"status": "ok"}`). |
 | `GET` | `/readyz` | None | Readiness probe checking Persu backend, Redis, and last LLM state. Returns `503` if degraded. Pass `?check_llm=true` to run a live Cloudflare Workers AI ping. |
 | `POST` | `/api/chat` | Optional Bearer or `x-device-id` | Main conversational endpoint. Requires a valid UUID `session_id`. |
-| `DELETE` | `/api/chat/sessions/{session_id}` | Bearer or `x-device-id` | Clears the caller's own scoped session history and context (`204 No Content`). |
+| `GET` | `/api/chat/sessions` | Bearer or `x-device-id` | Lists saved conversation summaries (newest first) owned by the authenticated user or guest device. |
+| `GET` | `/api/chat/sessions/{session_id}` | Bearer or `x-device-id` | Retrieves stored messages and facility context for a saved conversation (`403` on IDOR mismatch). |
+| `DELETE` | `/api/chat/sessions/{session_id}` | Bearer or `x-device-id` | Clears the caller's own scoped session history and index entry (`204 No Content`). |
+
 
 ### `POST /api/chat` Request
 
@@ -252,9 +257,9 @@ Copy `.env.example` to `.env` for local development. **Never commit `.env` or re
 | `LLM_STRICT_ERROR` | `false` | No | If `true`, returns HTTP `429`/`503` on LLM error instead of falling back locally. |
 | `LLM_SHOW_ERROR_IN_REPLY` | `true` (dev) | No | Appends a clear error code banner to replies when LLM fails (useful for staging diagnostics). |
 | `PERSU_BACKEND_URL` | `https://api.persu.fpna.ir` | Yes | Base URL of `persu-backend` (no trailing slash). |
-| `PERSU_HTTP_TIMEOUT` | `5.0` | No | Default HTTP client timeout for backend requests. |
-| `PERSU_ME_TIMEOUT` | `3.0` | No | Dedicated timeout for `GET /api/me` identity checks. |
-| `PERSU_FACILITIES_TIMEOUT` | `4.0` | No | Dedicated timeout for facilities, availability, and reservation endpoints. |
+| `PERSU_HTTP_TIMEOUT` | `12.0` | No | Default HTTP client timeout for backend requests. |
+| `PERSU_ME_TIMEOUT` | `4.0` | No | Dedicated timeout for `GET /api/me` identity checks. |
+| `PERSU_FACILITIES_TIMEOUT` | `10.0` | No | Dedicated timeout for facilities, availability, and reservation endpoints. |
 | `CHAT_REQUEST_BUDGET_SECONDS` | `24.0` | No | Hard end-to-end latency deadline for a single chat turn. |
 | `REDIS_URL` | `""` | **Yes** | Redis connection string (e.g. `redis://redis:6379/2`). Mandatory when `APP_ENV=production`. |
 | `SESSION_TTL_SECONDS` | `86400` | No | Session expiration TTL in seconds (default 24 hours). |
