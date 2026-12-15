@@ -57,6 +57,32 @@ TEHRAN_NEIGHBORHOODS = (
     "قیطریه", "جردن", "یوسف آباد", "امیرآباد", "انقلاب", "آزادی", "بعثت",
     "غرب تهران", "شرق تهران", "شمال تهران", "جنوب تهران", "مرکز تهران",
 )
+TEHRAN_REGION_NEIGHBORHOODS: dict[str, tuple[str, ...]] = {
+    "غرب تهران": (
+        "غرب تهران", "اکباتان", "پونک", "جنت آباد", "صادقیه", "آریا شهر",
+        "شهران", "ستارخان", "شهرک غرب", "سعادت آباد", "مرزداران", "چیتگر",
+        "تهرانسر", "آزادی", "کوهسار", "فردوس", "استاد معین", "سازمان برنامه",
+        "دهکده المپیک", "شهر زیبا", "مهرآباد",
+    ),
+    "شرق تهران": (
+        "شرق تهران", "تهرانپارس", "نارمک", "رسالت", "پیروزی", "افسریه",
+        "حکیمیه", "لویزان", "هنگام", "دماوند", "سبلان", "مجیدیه", "نیرو هوایی",
+        "خاک سفید", "تهران نو",
+    ),
+    "شمال تهران": (
+        "شمال تهران", "ولنجک", "نیاوران", "تجریش", "زعفرانیه", "فرمانیه",
+        "الهیه", "قیطریه", "جردن", "پاسداران", "اقدسیه", "درکه", "دروس",
+        "چیذر", "قلهک", "ونک", "میرداماد", "ازگل", "مینی سیتی", "دارآباد",
+    ),
+    "جنوب تهران": (
+        "جنوب تهران", "نازی آباد", "خانی آباد", "شهرری", "شهر ری", "شوش",
+        "یافت آباد", "کیانشهر", "خاوران", "بعثت", "تختی", "جوادیه", "بریانک",
+    ),
+    "مرکز تهران": (
+        "مرکز تهران", "انقلاب", "ولیعصر", "یوسف آباد", "امیرآباد", "فاطمی",
+        "مفتح", "حافظ", "جمهوری", "جمالزاده", "میدان حر", "بهشتی",
+    ),
+}
 
 PROFANITY_WORDS = [
     "احمق", "بیشعور", "بی شعور", "روانی", "نفهم", "خر", "گاو", "الاغ", "خفه", "کثافت",
@@ -252,33 +278,41 @@ def _clean_facility_target_text(text: str) -> str:
     return " ".join(cleaned.split()).strip()
 
 
+_PLAYER_COUNT_RE = re.compile(r"(\d+)\s*(?:نفریم|نفره|نفر|تاییم|تایی|تا\s*هستیم)")
+
+
 def extract_implicit_budget(user_text: str) -> tuple[int, int, int]:
-    """Extract (players, per_person_toman, total_budget_toman) with span masking."""
+    """Extract (players, per_person_toman, total_budget_toman) from colloquial Persian."""
     en_t = to_english_digits(normalize_text(user_text))
-    p_match = re.search(r"(\d+)\s*نفر", en_t)
+    p_match = _PLAYER_COUNT_RE.search(en_t)
     if not p_match:
         return 0, 0, 0
 
     text_without_players = en_t[: p_match.start()] + " " + en_t[p_match.end() :]
     pp_match = re.search(
-        r"(?:نفری|سهم هر نفر|دونگ|دنگ)(?:\s+[^\d\s]+){0,3}\s*(\d+)",
+        r"(?:نفری|سهم هر نفر|دونگ|دنگ)(?:\s+[^\d\s]+){0,3}\s*(\d+(?:\.\d+)?)\s*(میلیون|هزار|تومان|تومن)?",
         text_without_players,
     )
     if pp_match:
         players = int(p_match.group(1))
-        per_p = int(pp_match.group(1))
-        if per_p < 1000:
-            per_p *= 1000
-        return players, per_p, players * per_p
+        val = float(pp_match.group(1))
+        unit = pp_match.group(2) or ""
+        if "میلیون" in unit:
+            per_p = int(val * 1_000_000)
+        elif val < 1000:
+            per_p = int(val * 1000)
+        else:
+            per_p = int(val)
+        if players > 0 and per_p > 0:
+            return players, per_p, players * per_p
     return 0, 0, 0
 
 
 def extract_player_count(user_text: str) -> int:
     en_t = to_english_digits(normalize_text(user_text))
-    m = re.search(r"(\d+)\s*نفر", en_t)
+    m = _PLAYER_COUNT_RE.search(en_t)
     if m:
         return int(m.group(1))
-    # Avoid grabbing dates/times/session counts when 'نفر' is absent
     stripped = re.sub(r"\b1[34]\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", " ", en_t)
     stripped = re.sub(r"\b\d{1,2}:\d{2}\b", " ", stripped)
     stripped = re.sub(r"ساعت\s*\d{1,2}", " ", stripped)
@@ -453,6 +487,30 @@ def resolve_facility_from_context(
 # ---------------------------------------------------------------------------
 # Layer 3: Hybrid Intent Extraction (Fast-Path -> Cloudflare LLM -> Local Fallback)
 # ---------------------------------------------------------------------------
+_GENERIC_FILLER_WORDS = {
+    "سلام", "علیکم", "آرنا", "ارنا", "میخوام", "میخواهم", "میخام", "دنبال",
+    "هستم", "برم", "بریم", "پیدا", "کن", "معرفی", "نشون", "بده", "نشان",
+    "برام", "لطفا", "لطفاً", "یه", "یک", "تا", "در", "تو", "توی", "برای",
+    "واسه", "سالن", "زمین", "باشگاه", "مجموعه", "ورزشی", "خوب", "بگرد",
+    "میخوایم", "میخواهیم", "دارید", "دارین", "هست", "چی", "چیا", "کجا",
+}
+
+
+def _is_bare_query(user_text: str, known_values: list[str]) -> bool:
+    """Return True if the message only contains generic filler + known_values (no specific venue name)."""
+    norm = normalize_text(user_text)
+    for val in known_values:
+        if val:
+            norm = norm.replace(normalize_text(val), " ")
+    for kw in SORTED_SPORT_KEYS:
+        nk = normalize_text(kw)
+        if nk in norm and SPORT_SYNONYMS[kw] in known_values:
+            norm = norm.replace(nk, " ")
+    residual = [
+        tok for tok in norm.split()
+        if tok not in _GENERIC_FILLER_WORDS and len(tok) >= 2
+    ]
+    return len(residual) == 0
 
 def fast_path_extractor(user_text: str, session: SessionData) -> Optional[FacilityQuery]:
     text = user_text.strip()
@@ -680,7 +738,11 @@ def fast_path_extractor(user_text: str, session: SessionData) -> Optional[Facili
         )
 
     # 13. Direct search signals (sport, city, neighborhood, budget, gender, amenities, superlatives)
-    if sport or city or neighborhood or max_price > 0 or gender or amenities or has_superlative:
+    pending_clarification = session.last_filters.get("_pending_clarification") or {}
+    has_pending_answer = bool(pending_clarification) and bool(extract_jalali_date(action_text) or extract_start_time_hhmm(action_text))
+
+    
+    if sport or city or neighborhood or max_price > 0 or gender or amenities or has_superlative or has_pending_answer:
         q_obj = local_fallback_extractor(action_text, session)
         q_obj.also_calculate_split = wants_split
         if wants_split and q_obj.player_count == 0:
@@ -714,6 +776,8 @@ def local_fallback_extractor(user_text: str, session: SessionData) -> FacilityQu
     city, neighborhood = extract_city_and_neighborhood(user_text)
     gender = extract_gender(user_text)
     amenities = extract_amenities(user_text)
+    jalali_date = extract_jalali_date(user_text)
+    start_time = extract_start_time_hhmm(user_text)
 
     players, per_p, implicit_budget = extract_implicit_budget(user_text)
     explicit_price = extract_max_price(user_text)
@@ -741,11 +805,43 @@ def local_fallback_extractor(user_text: str, session: SessionData) -> FacilityQu
 
     only_available = any(w in norm_t for w in ["فعال", "باز باشه", "آزاد", "موجود"])
 
-    if not sport and not city and not neighborhood and (max_price > 0 or gender or amenities or sort_by != "relevance"):
-        sport = session.last_sport
-        city = session.last_city
+    # Merge answers to a previous clarifying question (e.g. Turn 1: "استخر" -> Turn 2: "تهران زیر ۴۰۰")
+    pending = session.last_filters.get("_pending_clarification") or {}
+    if pending:
+        if not sport and pending.get("sport"):
+            sport = str(pending["sport"])
+        if not city and not neighborhood and pending.get("city"):
+            city = str(pending["city"])
+        if max_price == 0 and pending.get("max_price"):
+            max_price = int(pending["max_price"])
+        if not gender and pending.get("gender"):
+            gender = pending["gender"]
+        if not amenities and pending.get("amenities"):
+            amenities = list(pending["amenities"])
+        if not jalali_date and pending.get("jalali_date"):
+            jalali_date = pending["jalali_date"]
+        if not start_time and pending.get("start_time"):
+            start_time = pending["start_time"]
+    else:
+        # Context refinement after a previous search (e.g. "والیبال زیر ۵۰۰" -> "تهران" or "سعادت آباد")
+        last_search = session.last_filters.get("_last_search_state") or {}
+        if not sport and (city or neighborhood) and _is_bare_query(user_text, [city, neighborhood]):
+            sport = str(last_search.get("sport") or session.last_sport or "")
+            if max_price == 0 and last_search.get("max_price"):
+                max_price = int(last_search["max_price"])
+            if not gender and last_search.get("gender"):
+                gender = last_search["gender"]
+            if not amenities and last_search.get("amenities"):
+                amenities = list(last_search["amenities"])
+        elif not sport and not city and not neighborhood and (
+            max_price > 0 or gender or amenities or sort_by != "relevance"
+        ):
+            sport = session.last_sport
+            city = session.last_city
 
-    has_filter = bool(sport or city or neighborhood or max_price > 0 or gender or amenities or sort_by != "relevance")
+    has_filter = bool(
+        sport or city or neighborhood or max_price > 0 or gender or amenities or sort_by != "relevance"
+    )
     intent: Literal["search", "chat"] = "search" if has_filter else "chat"
 
     return FacilityQuery(
@@ -761,10 +857,11 @@ def local_fallback_extractor(user_text: str, session: SessionData) -> FacilityQu
         only_available=only_available,
         sort_by=sort_by,
         only_top_one=only_top_one,
+        jalali_date=jalali_date,
+        start_time=start_time,
         player_count=players if players > 0 else extract_player_count(user_text),
         has_warm_greeting=detect_warm_greeting(user_text),
     )
-
 
 async def extract_filters(
     user_text: str,
@@ -887,11 +984,17 @@ async def search_persu_facilities(
 
     match_type = "exact"
     if filters.neighborhood and raw_results:
-        nb_norm = normalize_text(filters.neighborhood)
+        region_terms = TEHRAN_REGION_NEIGHBORHOODS.get(filters.neighborhood)
+        search_terms = [normalize_text(t) for t in region_terms] if region_terms else [normalize_text(filters.neighborhood)]
         nb_matches = [
             f
             for f in raw_results
-            if nb_norm in normalize_text(f"{f.get('location') or ''} {f.get('name') or ''}")
+            if any(
+                term in normalize_text(
+                    f"{f.get('location') or ''} {f.get('address') or ''} {f.get('district') or ''} {f.get('name') or ''}"
+                )
+                for term in search_terms
+            )
         ]
         if nb_matches:
             raw_results = nb_matches
@@ -1497,6 +1600,20 @@ def generate_quick_replies(
         "قوانین کنسلی و بازپرداخت",
     ]
 
+def _build_search_results_bullets(facilities: list[dict[str, Any]], player_count: int = 0) -> str:
+    lines: list[str] = []
+    for idx, f in enumerate(facilities, start=1):
+        loc = f.get("district") or f.get("city") or f.get("location") or ""
+        loc_part = f" ({loc})" if loc else ""
+        price_str = _format_price(f)
+        rating_str = _format_rating(f)
+        per_p_part = ""
+        if player_count > 1 and f.get("price") is not None and f["price"] >= MIN_REALISTIC_PRICE_TOMAN:
+            per_p_part = f" — نفری **{int(f['price']) // player_count:,} تومان**"
+        lines.append(
+            f"{idx}. **{f['name']}**{loc_part} | تعرفه: **{price_str}**{per_p_part} | امتیاز: **{rating_str}**"
+        )
+    return "\n".join(lines)
 
 async def handle_chat_turn(
     user_query: str,
@@ -1936,22 +2053,100 @@ async def handle_chat_turn(
                     filters.sort_by != "relevance",
                 ])
 
+                # Check for underspecified queries ("استخر" or "تهران" with no other constraints)
+                is_bare_sport_only = (
+                    bool(filters.sport)
+                    and not filters.city
+                    and not filters.neighborhood
+                    and filters.max_price == 0
+                    and not filters.gender
+                    and not filters.amenities
+                    and filters.sort_by == "relevance"
+                    and not filters.only_available
+                    and _is_bare_query(user_query, [filters.sport])
+                )
+                is_bare_city_only = (
+                    bool(filters.city)
+                    and not filters.sport
+                    and not filters.neighborhood
+                    and filters.max_price == 0
+                    and not filters.gender
+                    and not filters.amenities
+                    and filters.sort_by == "relevance"
+                    and not filters.only_available
+                    and _is_bare_query(user_query, [filters.city])
+                )
+
                 if not has_any_criteria:
                     reply = (
                         f"{meta_apology}{greeting_prefix}{policy_prefix}"
                         "برای آخر هفته و دورهمی با دوستان، رشته‌هایی مثل **فوتسال، پدل، استخر، تنیس یا بیلیارد** "
                         "گزینه‌های خیلی جذابی هستند! در کدام **شهر** هستید و حدوداً چند نفرید تا بهترین مجموعه‌ها را پیشنهاد بدهم؟"
                     )
+                elif is_bare_sport_only:
+                    session.last_sport = filters.sport
+                    session.last_filters["_pending_clarification"] = {
+                        "sport": filters.sport,
+                        "jalali_date": filters.jalali_date,
+                        "start_time": filters.start_time,
+                    }
+                    date_note = f" برای تاریخ **{filters.jalali_date}**" if filters.jalali_date else ""
+                    reply = (
+                        f"{meta_apology}{greeting_prefix}{policy_prefix}"
+                        f"با کمال میل! برای اینکه بهترین **{filters.sport}**{date_note} رو براتون پیدا کنم، لطفاً بگید:\n"
+                        "• کدوم **شهر یا محله** مد نظرتونه؟\n"
+                        "• **سقف بودجه** (یا تعداد نفرات) چقدره؟\n"
+                        "• اگر **روز/ساعت** یا پذیرش خاصی (**بانوان / آقایان**) براتون مهمه بفرمایید."
+                    )
+                    suggested_slot_buttons = [
+                        f"{filters.sport} در تهران",
+                        f"{filters.sport} در مشهد",
+                        f"{filters.sport} در شیراز",
+                        f"ارزان‌ترین {filters.sport} در تهران",
+                    ]
+                elif is_bare_city_only:
+                    session.last_city = filters.city
+                    session.last_filters["_pending_clarification"] = {
+                        "city": filters.city,
+                        "jalali_date": filters.jalali_date,
+                        "start_time": filters.start_time,
+                    }
+                    reply = (
+                        f"{meta_apology}{greeting_prefix}{policy_prefix}"
+                        f"برای شهر **{filters.city}** دنبال چه **رشته ورزشی** هستید؟ "
+                        "(مثلاً استخر، فوتسال، فوتبال، تنیس، پدل، والیبال یا بدنسازی)\n"
+                        "اگر **محله، سقف بودجه یا روز خاصی** هم مد نظرتونه بفرمایید تا دقیق‌ترین گزینه‌ها رو بیارم."
+                    )
+                    suggested_slot_buttons = [
+                        f"فوتسال در {filters.city}",
+                        f"استخر در {filters.city}",
+                        f"تنیس در {filters.city}",
+                        f"والیبال در {filters.city}",
+                    ]
                 else:
+                    session.last_filters.pop("_pending_clarification", None)
                     search_res = await search_persu_facilities(filters, deadline=deadline)
                     facilities = search_res["facilities"]
                     match_type = search_res["match_type"]
                     total_found = search_res["total_found"]
 
+                    session.last_filters["_last_search_state"] = {
+                        "sport": filters.sport,
+                        "max_price": filters.max_price,
+                        "gender": filters.gender,
+                        "amenities": filters.amenities,
+                    }
+
                     unsp_prefix = (
                         f"توجه: در حال حاضر مجموعه‌ای برای **{filters.unsupported_sport_name}** در پرسو ثبت نشده است؛ "
                         "اما برای بخش دیگر درخواست شما، "
                         if filters.unsupported_sport_name
+                        else ""
+                    )
+                    missing_city_hint = (
+                        "\n\n💡 چون نام شهر مشخص نبود، نتایج از سراسر ایران نمایش داده شدند؛ "
+                        "اگر شهر یا محله خاصی مد نظرتونه (مثلاً «تهران» یا «شیراز») همین الان بنویسید تا براتون فیلتر کنم."
+                        if (not filters.city and not filters.neighborhood and not filters.only_top_one)
                         else ""
                     )
 
@@ -1962,7 +2157,6 @@ async def handle_chat_turn(
                         if filters.sport:
                             session.last_sport = filters.sport
 
-                        names = "، ".join(f"**{f['name']}**" for f in facilities)
                         budget_prefix = filters.implicit_budget_note or ""
                         if filters.only_top_one and len(facilities) == 1:
                             c = facilities[0]
@@ -1979,17 +2173,24 @@ async def handle_chat_turn(
                                 f"{rating_part} است."
                             )
                         elif match_type == "exact":
-                            extra_cnt = f" (نمایش {len(facilities)} مورد برتر از {total_found} نتیجه)" if total_found > len(facilities) else ""
+                            bullets = _build_search_results_bullets(facilities, filters.player_count)
+                            if len(facilities) == 1:
+                                header = "مجموعه زیر مطابق با درخواست شما پیدا شد:"
+                            else:
+                                extra_cnt = f" (نمایش {len(facilities)} مورد برتر از {total_found} نتیجه)" if total_found > len(facilities) else ""
+                                header = f"این مجموعه‌ها مطابق با درخواست شما پیدا شدند{extra_cnt}:"
                             reply = (
                                 f"{meta_apology}{greeting_prefix}{policy_prefix}{unsp_prefix}{budget_prefix}"
-                                f"بر اساس درخواست شما مجموعه‌های {names} یافت شدند{extra_cnt}. "
-                                "می‌توانید جزئیات یا سانس‌های خالی هرکدام را ببینید، آن‌ها را مقایسه کنید یا مستقیم رزرو نمایید."
+                                f"{header}\n\n{bullets}\n\n"
+                                "برای دیدن سانس‌های خالی، جزئیات یا رزرو، روی هر مجموعه بزنید یا شماره آن را بگویید."
+                                f"{missing_city_hint}"
                             )
                         else:
+                            bullets = _build_search_results_bullets(facilities, filters.player_count)
                             reply = (
                                 f"{meta_apology}{greeting_prefix}{policy_prefix}{unsp_prefix}{budget_prefix}"
-                                f"مجموعه‌ای با تمامی شروط دقیق شما یافت نشد؛ "
-                                f"اما نزدیک‌ترین گزینه‌های پیشنهادی ({names}) در زیر نمایش داده شده‌اند."
+                                "مجموعه‌ای با تمام شروط دقیق شما پیدا نشد؛ اما نزدیک‌ترین گزینه‌های موجود:\n\n"
+                                f"{bullets}{missing_city_hint}"
                             )
                     else:
                         reply = (
